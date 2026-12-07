@@ -77,13 +77,6 @@ const MAP_PIXELS: u32 = 2048;
 /// Pixels per thread of the woven fabric textures.
 pub const WEAVE_PIXELS: u32 = 8;
 
-/// How far round the grabbed point the pull tool moves the cloth, metres.
-/// A handful: the middle of it is held and goes with the cursor, the
-/// cloth around follows by itself.
-const GRAB_RADIUS: f32 = 0.06;
-/// How much of the way to the cursor the grabbed point goes per step.
-const GRAB_STRENGTH: f32 = 1.0;
-
 /// Radius the avatar's collision field is closed with for a cloth mesh of
 /// the given particle distance (mm): half a triangle edge, within reason.
 pub fn closing_radius(particle_distance_mm: f32) -> f32 {
@@ -144,6 +137,8 @@ pub struct Session {
     avatar_dirty: bool,
     /// The avatar's looks as last drawn.
     shown_appearance: avatar::Appearance,
+    /// Whether the avatar was last drawn in modest mode.
+    shown_modest: bool,
     /// The targets the body was last solved for.
     solved_targets: [Option<f32>; Measure::ALL.len()],
     /// Targets or build changed while dragging: solve on release.
@@ -187,13 +182,39 @@ pub struct Session {
     /// The chair for sitting, for a body shape: `(shape version, min, max)`.
     chair: Option<(u64, glam::Vec3, glam::Vec3)>,
     scene_grab: Option<SceneGrab>,
+    /// How much of the move tool's move each garment vertex gets while it
+    /// holds the cloth, for showing it (empty otherwise).
+    grab_highlight: Vec<f32>,
+    /// The avatar's silhouette for the 2D view, and what it was made from.
+    silhouette: Option<SilhouetteCache>,
+    /// The silhouette being dragged round the 2D view: where the pointer
+    /// was last, mm.
+    silhouette_drag: Option<Vec2>,
     pub quit_requested: bool,
 }
 
+/// The avatar seen flat, for the 2D view (see `Session::refresh_silhouette`).
+struct SilhouetteCache {
+    /// The body mesh (its address, size and a sample of it) and the view.
+    key: (usize, usize, u32, u32),
+    shape: avatar::Silhouette,
+    fill: std::sync::Arc<Vec<Vec2>>,
+    outline: std::sync::Arc<Vec<[Vec2; 2]>>,
+}
+
+/// The silhouette is sampled on this grid, metres.
+const SILHOUETTE_CELL: f32 = 0.004;
+
+/// The move tool holding the cloth: the point taken hold of, which moves
+/// in the plane through it facing the camera.
 struct SceneGrab {
-    vertex: u32,
     origin: glam::Vec3,
     normal: glam::Vec3,
+    /// Before the garment is draped (the simulation off, in CLO's terms)
+    /// the whole piece moves as it is: its vertices and where they were.
+    /// Draped or simulating, the cloth round the point is pulled instead
+    /// (`None`).
+    rigid: Option<(std::ops::Range<u32>, Vec<glam::Vec3>)>,
 }
 
 impl Session {
@@ -265,6 +286,7 @@ impl Session {
             colliders,
             avatar_dirty: true,
             shown_appearance: avatar::Appearance::default(),
+            shown_modest: false,
             solved_targets: [None; Measure::ALL.len()],
             fit_due: false,
             formulas_applied: None,
@@ -286,6 +308,9 @@ impl Session {
             auto_simulate: true,
             chair: None,
             scene_grab: None,
+            grab_highlight: Vec::new(),
+            silhouette: None,
+            silhouette_drag: None,
             quit_requested: false,
         }
     }
@@ -308,6 +333,10 @@ impl Session {
             self.shown_appearance = self.editor.avatar.appearance;
             self.avatar_dirty = true;
         }
+        if self.editor.avatar.modest != self.shown_modest {
+            self.shown_modest = self.editor.avatar.modest;
+            self.avatar_dirty = true;
+        }
         if let Some(imported) = &mut self.imported {
             imported.set_closing(closing_radius(self.editor.simulation.particle_distance));
         } else if let Some(body) = &mut self.body {
@@ -325,7 +354,7 @@ impl Session {
                 .collect();
             let shape_edited =
                 wanted.params != body.params || wanted.targets != self.solved_targets;
-            self.fit_due |= shape_edited && !targets.is_empty();
+            self.fit_due |= shape_edited && !targets.is_empty() && !wanted.apply_saved_params;
             if targets.is_empty() {
                 wanted.fit = None;
                 self.fit_due = false;
@@ -335,6 +364,11 @@ impl Session {
                 // button to be released.
                 wanted.fit = Some(avatar::fit_all(body.model(), &mut wanted.params, &targets));
                 self.fit_due = false;
+            }
+            if wanted.apply_saved_params {
+                wanted.fit = None;
+                self.fit_due = false;
+                wanted.apply_saved_params = false;
             }
             if shape_edited || wanted.params != body.params {
                 self.solved_targets = wanted.targets;
@@ -452,6 +486,21 @@ impl Session {
                         |document| document.unlink_mirrored_clone(id),
                         &mut changes,
                     );
+                }
+                UiCommand::LinkCloneMovement(id, linked) => {
+                    let label = if linked {
+                        "Mirror movement"
+                    } else {
+                        "Unlink movement"
+                    };
+                    let before = self.document.revision();
+                    self.edit(
+                        label,
+                        |document| document.set_mirrored_moves_linked(id, linked),
+                        &mut changes,
+                    );
+                    // Linked again: the partner was put opposite.
+                    arrange |= linked && self.document.revision() != before;
                 }
                 UiCommand::DeletePiece => {
                     if let Some(id) = self.editor.selected_piece {
@@ -838,6 +887,7 @@ impl Session {
                         if let Some(avatar) = &project.avatar {
                             // Applied with the next frame's avatar update.
                             self.editor.avatar.params = avatar.params();
+                            self.editor.avatar.apply_saved_params = true;
                             self.editor.avatar.pose = avatar.pose();
                             self.editor.avatar.targets = avatar.targets();
                             self.editor.avatar.appearance = avatar.appearance();
@@ -1063,19 +1113,12 @@ impl Session {
             }
         }
 
-        if arrange {
-            if let Some((mesh, measurements)) = self.avatar() {
-                let (mesh, measurements) = (mesh.clone(), *measurements);
-                avatar::arrange_around(&mut self.document, &mesh, &measurements);
-            }
-            // Every piece goes back to its arrangement, moved or not.
-            changes.push(DocumentChange::Everything);
-        }
-
+        self.refresh_silhouette();
         if let Some(input) = &canvas {
             if std::mem::take(&mut self.fit_canvas) {
                 self.fit_canvas_to_document(Vec2::new(input.size[0] as f32, input.size[1] as f32));
             }
+            let input = &self.drag_silhouette(input);
             self.canvas_tool.update(
                 input,
                 &mut self.canvas_camera,
@@ -1095,7 +1138,12 @@ impl Session {
                 app_ui::SceneTool::Pen | app_ui::SceneTool::EditLines | app_ui::SceneTool::Flatten
             ) {
                 self.update_scene_pen(input, &mut changes);
-            } else if self.editor.canvas_tool == app_ui::CanvasTool::Pull {
+            } else if self.editor.canvas_tool == app_ui::CanvasTool::Pull
+                || self.scene_grab.is_some()
+                || self.grabs_cloth(input)
+            {
+                // As CLO's Select/Move tool: a drag that starts on the
+                // cloth moves it, one beside it turns the view.
                 self.update_scene_pull(input);
             } else if matches!(
                 self.editor.canvas_tool,
@@ -1115,6 +1163,16 @@ impl Session {
                     changes.push(DocumentChange::Everything);
                 }
             }
+        }
+
+        // After the 3D view's input: its Place tool moves pieces on the body.
+        if arrange {
+            if let Some((mesh, measurements)) = self.avatar() {
+                let (mesh, measurements) = (mesh.clone(), *measurements);
+                avatar::arrange_around(&mut self.document, &mesh, &measurements);
+            }
+            // Every piece goes back to its arrangement, moved or not.
+            changes.push(DocumentChange::Everything);
         }
 
         // Particle distance switcher: a new resolution re-meshes everything.
@@ -1149,7 +1207,7 @@ impl Session {
         let mut steps = 0;
         if !threaded {
             steps = self.editor.timeline.advance(dt) + extra_steps;
-            if self.scene_grab.is_some() {
+            if self.pulling() {
                 steps = steps.max(1);
             }
             // After the avatar moved, let the garment settle even when paused.
@@ -1203,6 +1261,7 @@ impl Session {
                     body_mesh: collider.cloned(),
                     dt: step,
                 });
+            let pulling = self.pulling();
             let simulation = self.simulation.as_mut().expect("checked");
             if let Some(scene) = scene {
                 if rebind {
@@ -1225,7 +1284,7 @@ impl Session {
                 self.settle_steps += extra_steps;
                 let wanted = (self.editor.timeline.playing
                     || self.settle_steps > 0
-                    || self.scene_grab.is_some())
+                    || pulling)
                     && !field_pending
                     && !animating;
                 simulation.run(wanted);
@@ -1761,6 +1820,97 @@ impl Session {
         }
     }
 
+    /// Makes the 2D view's silhouette for the avatar as it is now and the
+    /// chosen view, when it is shown. Not while an animation plays: the
+    /// body changes every frame, and the silhouette is for drafting.
+    fn refresh_silhouette(&mut self) {
+        let view = self.editor.view.silhouette;
+        if !view.show {
+            return;
+        }
+        let playing = self.editor.avatar.animation.motion.is_some() && self.silhouette.is_some();
+        let Some((mesh, _)) = self.avatar() else {
+            return;
+        };
+        let sample = mesh
+            .positions
+            .iter()
+            .step_by((mesh.positions.len() / 64).max(1))
+            .map(|p| p.x + 3.0 * p.y + 7.0 * p.z)
+            .sum::<f32>();
+        let key = (
+            mesh.positions.as_ptr() as usize,
+            mesh.positions.len(),
+            sample.to_bits(),
+            view.yaw.to_bits(),
+        );
+        let fresh = self.silhouette.as_ref().is_some_and(|c| c.key == key);
+        if fresh || (playing && self.silhouette.as_ref().is_some_and(|c| c.key.3 == key.3)) {
+            return;
+        }
+        let shape = avatar::Silhouette::new(mesh, view.yaw, SILHOUETTE_CELL);
+        let height = shape.bounds.1.y;
+        self.silhouette = Some(SilhouetteCache {
+            key,
+            fill: std::sync::Arc::new(shape.fill.clone()),
+            outline: std::sync::Arc::new(shape.outline.clone()),
+            shape,
+        });
+        // First shown: next to the pieces, the shoulders level with their
+        // tops (where bodices start).
+        if view.offset.is_none() {
+            let bounds = self
+                .document
+                .pieces()
+                .iter()
+                .map(|p| p.outline.bounds())
+                .reduce(|(lo, hi), (min, max)| (lo.min(min), hi.max(max)));
+            let shoulders = 0.82 * height * 1000.0;
+            let offset = match bounds {
+                Some((min, max)) => Vec2::new(0.5 * (min.x + max.x), max.y - shoulders),
+                None => Vec2::new(0.0, -shoulders),
+            };
+            self.editor.view.silhouette.offset = Some(offset);
+        }
+    }
+
+    /// The silhouette moves with a drag of the select tool that starts on
+    /// it where no piece is. Returns the input left for the canvas tools
+    /// (without that drag).
+    fn drag_silhouette(&mut self, input: &app_ui::ViewportInput) -> app_ui::ViewportInput {
+        let mut rest = *input;
+        let view = self.editor.view.silhouette;
+        let (Some(cache), Some(offset), true) = (&self.silhouette, view.offset, view.show) else {
+            self.silhouette_drag = None;
+            return rest;
+        };
+        let viewport = Vec2::new(input.size[0] as f32, input.size[1] as f32);
+        let world = |p: Vec2| self.canvas_camera.screen_to_world(p, viewport);
+        if input.primary.started
+            && self.editor.canvas_tool == app_ui::CanvasTool::Select
+            && let Some(at) = input.press_origin.or(input.pointer).map(world)
+        {
+            let radius = 6.0 * self.canvas_camera.pixel_size();
+            let on_piece = self.document.pick_piece(at).is_some()
+                || self.document.pick_edge(at, radius).is_some();
+            if !on_piece && cache.shape.contains((at - offset) / 1000.0) {
+                self.silhouette_drag = Some(at);
+            }
+        }
+        if let Some(last) = self.silhouette_drag {
+            if let Some(at) = input.pointer.map(world) {
+                self.editor.view.silhouette.offset = Some(offset + (at - last));
+                self.silhouette_drag = Some(at);
+            }
+            if input.primary.stopped || !(input.primary.dragging || input.primary.started) {
+                self.silhouette_drag = None;
+            }
+            rest.primary = app_ui::ButtonDrag::default();
+            rest.clicked = false;
+        }
+        rest
+    }
+
     /// The avatar garments are arranged around and shown on: the imported
     /// one if there is one, else the parametric body.
     pub fn avatar(&self) -> Option<(&avatar::BodyMesh, &avatar::Measurements)> {
@@ -1769,6 +1919,20 @@ impl Session {
             (None, Some(body)) => Some((&body.mesh, &body.measurements)),
             (None, None) => None,
         }
+    }
+
+    /// Whether a drag starting now takes hold of the cloth: the default 3D
+    /// tool and the press on the garment.
+    fn grabs_cloth(&self, input: &app_ui::ViewportInput) -> bool {
+        if !input.primary.started || self.editor.pen.tool != app_ui::SceneTool::Orbit {
+            return false;
+        }
+        let Some(pressed) = input.press_origin.or(input.pointer) else {
+            return false;
+        };
+        let viewport = Vec2::new(input.size[0] as f32, input.size[1] as f32);
+        let (origin, direction) = self.scene_camera.ray(pressed, viewport);
+        controllers::surface_hit(&self.topology, origin, direction).is_some()
     }
 
     fn update_scene_pull(&mut self, input: &app_ui::ViewportInput) {
@@ -1781,55 +1945,115 @@ impl Session {
             self.scene_camera.dolly(input.zoom);
         }
         let Some(pointer) = input.pointer else { return };
-        let (origin, direction) = self.scene_camera.ray(pointer, viewport);
+        // Taken hold of where the button went down, not where the drag
+        // was recognised a few pixels on.
+        let pressed = input
+            .press_origin
+            .filter(|_| input.primary.started)
+            .unwrap_or(pointer);
+        let (origin, direction) = self.scene_camera.ray(pressed, viewport);
         if input.primary.started
             && self.scene_grab.is_none()
             && let Some((hit, point)) = controllers::surface_hit(&self.topology, origin, direction)
         {
-            let triangle = self.topology.mesh().triangle(hit.triangle);
-            let weights = [hit.barycentric.x, hit.barycentric.y, hit.barycentric.z];
-            let vertex = triangle
-                .into_iter()
-                .zip(weights)
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(vertex, _)| vertex);
-            if let Some(vertex) = vertex {
-                self.scene_grab = Some(SceneGrab {
-                    vertex,
-                    origin: point,
-                    normal: direction.normalize_or_zero(),
-                });
-            }
+            let mesh = self.topology.mesh();
+            let triangle = mesh.triangle(hit.triangle);
+            let grab = topology_sync::Grab {
+                triangle,
+                point,
+                settings: self.editor.simulation.grab,
+            };
+            // Draped (the simulation only rests once the cloth does) or
+            // simulating, the cloth is pulled; pieces still being arranged
+            // round the avatar move as they are, as in CLO with the
+            // simulation off.
+            let simulating =
+                self.simulation.is_some() && (self.editor.timeline.playing || self.draped);
+            let mut highlight = vec![0.0f32; mesh.vertex_count()];
+            let rigid = if simulating {
+                // A soft selection round the point, as CLO's pinching:
+                // a broad patch of cloth goes along, not one particle.
+                let graph = topology_sync::fabric_graph(mesh);
+                for (i, w) in topology_sync::soft_selection(&graph, &mesh.positions, &grab) {
+                    highlight[i as usize] = w;
+                }
+                if let Some(simulation) = &mut self.simulation {
+                    simulation.begin_grab(grab);
+                }
+                None
+            } else {
+                mesh.pieces
+                    .iter()
+                    .find(|span| span.vertices.contains(&triangle[0]))
+                    .map(|span| {
+                        let range = span.vertices.start as usize..span.vertices.end as usize;
+                        highlight[range.clone()].fill(1.0);
+                        (span.vertices.clone(), mesh.positions[range].to_vec())
+                    })
+            };
+            self.grab_highlight = highlight;
+            self.scene_grab = Some(SceneGrab {
+                origin: point,
+                normal: direction.normalize_or_zero(),
+                rigid,
+            });
+            self.garment_dirty = true;
         }
-        if let Some(grab) = &self.scene_grab {
-            let denominator = direction.dot(grab.normal);
-            if denominator.abs() > 1e-5 {
-                let distance = (grab.origin - origin).dot(grab.normal) / denominator;
-                if distance.is_finite() && distance >= 0.0 {
-                    let target = origin + direction * distance;
-                    if let Some(simulation) = &mut self.simulation {
-                        // A broad influence rearranges a patch of cloth
-                        // instead of pinching one particle: the middle of
-                        // it follows the cursor, the rest less and less.
-                        simulation.set_grab(grab.vertex, target, GRAB_RADIUS, GRAB_STRENGTH);
-                        self.garment_dirty = true;
-                    } else {
-                        self.garment_dirty = true;
+        let Some(grab) = &self.scene_grab else { return };
+        let denominator = direction.dot(grab.normal);
+        if denominator.abs() > 1e-5 {
+            let distance = (grab.origin - origin).dot(grab.normal) / denominator;
+            if distance.is_finite() && distance >= 0.0 {
+                let target = origin + direction * distance;
+                match &grab.rigid {
+                    Some((vertices, start)) => {
+                        let shift = target - grab.origin;
+                        let mesh = self.topology.mesh_mut();
+                        for (i, from) in vertices.clone().zip(start) {
+                            if let Some(p) = mesh.positions.get_mut(i as usize) {
+                                *p = *from + shift;
+                            }
+                        }
+                        mesh.recompute_normals();
+                    }
+                    None => {
+                        if let Some(simulation) = &mut self.simulation {
+                            simulation.move_grab(target);
+                        }
                     }
                 }
+                self.garment_dirty = true;
             }
-            if input.primary.stopped {
-                if self.scene_grab.take().is_some() {
+        }
+        if input.primary.stopped
+            && let Some(grab) = self.scene_grab.take()
+        {
+            self.grab_highlight.clear();
+            self.topology.mesh_mut().recompute_normals();
+            self.garment_dirty = true;
+            match grab.rigid {
+                // Put down where it was moved; the simulation carries on
+                // from there when it is next started.
+                Some(_) => {
+                    if let Some(simulation) = &mut self.simulation {
+                        simulation.set_positions(self.topology.mesh());
+                    }
+                }
+                None => {
                     if let Some(simulation) = &mut self.simulation {
                         simulation.clear_grab();
                     }
-                    self.topology.mesh_mut().recompute_normals();
-                    self.garment_dirty = true;
                     // Let go: the cloth falls into place and settles.
                     self.editor.timeline.playing = true;
                 }
             }
         }
+    }
+
+    /// Whether the move tool is pulling cloth through the simulation (it
+    /// runs while it does, even when paused).
+    fn pulling(&self) -> bool {
+        self.scene_grab.as_ref().is_some_and(|g| g.rigid.is_none())
     }
 
     fn update_scene_annotation(
@@ -1884,6 +2108,10 @@ impl Session {
     /// Per-vertex values for the garment's technical view (empty for the
     /// fabric view) and how the renderer should colour them.
     pub fn surface_overlay(&self) -> (SurfaceOverlay, &[f32]) {
+        // The cloth in the move tool's hand, over any other view.
+        if !self.grab_highlight.is_empty() {
+            return (SurfaceOverlay::Pinch, &self.grab_highlight);
+        }
         let view = &self.editor.view;
         let overlay = match view.surface {
             SurfaceView::Fabric => SurfaceOverlay::Fabric,
@@ -2189,6 +2417,16 @@ impl Session {
             sketch_points: editor.sketch_points.clone(),
             sketch_cursor: editor.sketch_preview,
             marker: editor.point_marker.map(|m| m.position),
+            silhouette: self
+                .silhouette
+                .as_ref()
+                .zip(editor.view.silhouette.offset)
+                .filter(|_| editor.view.silhouette.show)
+                .map(|(cache, offset)| gfx_render::CanvasSilhouette {
+                    fill: cache.fill.clone(),
+                    outline: cache.outline.clone(),
+                    offset,
+                }),
         }
     }
 

@@ -25,7 +25,8 @@ pub use panels::{Panel, PanelContext};
 pub use state::{
     AnimationState, AvatarState, CanvasTool, CanvasView, CharacterEntry, EditorState, ExportFormat,
     GarmentStatus, IoState, PatternImportState, PenState, PointMarker, RenderState, Sample,
-    ScaleMode, SceneStats, SceneTool, SewPick, SimulationState, SurfaceView, Timeline, UiCommand,
+    ScaleMode, SceneStats, SceneTool, SewPick, SilhouetteView, SimulationState, SurfaceView, Timeline,
+    UiCommand,
     UiOutput, ViewOptions, ViewportTextures,
 };
 pub use viewport::{ButtonDrag, ViewportInput};

@@ -279,7 +279,50 @@ impl BodyMesh {
     /// Height of the body's upper surface (shoulders, not the head) above a
     /// point `x` to the side of the centre line, or `None` if the body does
     /// not reach that far out. Used to start garments above the shoulders.
+    ///
+    /// Over the neck (see [`BodyMesh::neck_side`]) it is the height of the
+    /// shoulder line where the neck begins, not the neck, chin or jaw.
     pub fn shoulder_surface(&self, x: f32) -> Option<f32> {
+        let x = x.abs();
+        match self.neck_side() {
+            Some(neck) if x < neck => self.upper_surface(neck),
+            _ => self.upper_surface(x),
+        }
+    }
+
+    /// How far to the side of the centre line the neck begins, metres:
+    /// found from the shoulders inwards, where the body's upper surface
+    /// stops rising gently and climbs up the neck. A shoulder seam ends
+    /// there; measured over the neck, a front started a hand's width too
+    /// high (the neckline at eye level) and folded over the chest as it
+    /// was sewn.
+    pub fn neck_side(&self) -> Option<f32> {
+        /// Outwards from the centre to here, in steps of `STEP`...
+        const REACH: f32 = 0.14;
+        const STEP: f32 = 0.005;
+        /// ...a drop of more than this in a step is the side of the neck
+        /// (or the jaw's edge over it): the last one is where the shoulder
+        /// begins.
+        const NECK_DROP: f32 = 0.015;
+        let mut side = None;
+        let mut previous = self.upper_surface(0.0)?;
+        let mut s = STEP;
+        while s <= REACH {
+            let Some(height) = self.upper_surface(s) else {
+                break;
+            };
+            if previous - height > NECK_DROP {
+                side = Some(s);
+            }
+            previous = height;
+            s += STEP;
+        }
+        side
+    }
+
+    /// Highest body point above `x` (either side of the body), below the
+    /// head.
+    fn upper_surface(&self, x: f32) -> Option<f32> {
         let limit = 0.9 * self.height();
         let top = self
             .positions

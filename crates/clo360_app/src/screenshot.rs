@@ -34,6 +34,14 @@
 //!   for inspecting a particular early animation pose.
 //! * `--fabric denim|corduroy` — apply a close-up material preset for visual
 //!   shader checks.
+//! * `--drag START,X,Y,DX,DY,FRAMES,HOLD` — drag the cloth in the 3D view
+//!   with the default tool (the move tool): pressed START frames after the
+//!   editor is ready at (X, Y), fractions of the 3D view, moved DX, DY
+//!   pixels over FRAMES frames, held HOLD frames, let go. Prints how much
+//!   cloth moved how far when let go and at the end.
+//! * `--silhouette YAW` — show the avatar silhouette in the 2D view, seen
+//!   from YAW degrees round the body (0 front, 90 left, 180 back);
+//!   `--canvas-drag` takes the same values as `--drag`, in the 2D view.
 //!
 //! `CLO360_OVERLAP_DEBUG=1` prints, for every buttoned pair of pieces, how
 //! many vertices of the under piece ended up in front of the top piece
@@ -88,6 +96,61 @@ struct Options {
     bake_seconds: Option<f32>,
     solver: Option<SolverBackend>,
     fabric: Option<cad_core::FabricPattern>,
+    drag: Option<Drag>,
+    /// `--canvas-drag`: the same in the 2D view (with its tool, Select).
+    canvas_drag: Option<Drag>,
+    /// `--silhouette YAW`: the avatar silhouette in the 2D view, seen from
+    /// that angle.
+    silhouette: Option<f32>,
+}
+
+/// `--drag START,X,Y,DX,DY,FRAMES,HOLD`: a mouse drag in the 3D view with
+/// the default tool. Pressed START frames after the editor is ready at
+/// (X, Y) (fractions of the 3D view), moved by (DX, DY) pixels over
+/// FRAMES frames, held there HOLD frames and let go.
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    start: u32,
+    at: glam::Vec2,
+    by: glam::Vec2,
+    frames: u32,
+    hold: u32,
+}
+
+impl Drag {
+    fn parse(text: &str) -> anyhow::Result<Self> {
+        let v: Vec<f32> = text.split(',').map(str::parse).collect::<Result<_, _>>()?;
+        anyhow::ensure!(v.len() == 7, "--drag takes START,X,Y,DX,DY,FRAMES,HOLD");
+        Ok(Self {
+            start: v[0] as u32,
+            at: glam::Vec2::new(v[1], v[2]),
+            by: glam::Vec2::new(v[3], v[4]),
+            frames: (v[5] as u32).max(1),
+            hold: v[6] as u32,
+        })
+    }
+
+    /// The 3D view's input `k` frames after the press, or `None` outside
+    /// the drag.
+    fn input(&self, k: i64, scene: &mut app_ui::ViewportInput) -> bool {
+        let release = i64::from(self.frames + self.hold);
+        if k < 0 || k > release {
+            return false;
+        }
+        let size = glam::Vec2::new(scene.size[0] as f32, scene.size[1] as f32);
+        let from = self.at * size;
+        let along = |k: i64| self.by * (k.clamp(0, i64::from(self.frames)) as f32 / self.frames as f32);
+        scene.hovered = true;
+        scene.press_origin = Some(from);
+        scene.pointer = Some(from + along(k));
+        scene.drag_delta = along(k) - along(k - 1);
+        scene.primary = app_ui::ButtonDrag {
+            started: k == 0,
+            dragging: k < release,
+            stopped: k == release,
+        };
+        true
+    }
 }
 
 /// `R,G,B` in sRGB 0–255 as linear RGB.
@@ -210,6 +273,9 @@ fn options(args: &[String]) -> anyhow::Result<Options> {
             Some("corduroy") => Some(cad_core::FabricPattern::Corduroy),
             Some(other) => anyhow::bail!("unknown fabric {other:?} (denim or corduroy)"),
         },
+        drag: value("--drag").map(|t| Drag::parse(&t)).transpose()?,
+        canvas_drag: value("--canvas-drag").map(|t| Drag::parse(&t)).transpose()?,
+        silhouette: value("--silhouette").map(|t| t.parse()).transpose()?,
     })
 }
 
@@ -271,6 +337,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         session.editor.simulation.settings.backend = solver;
     }
     session.editor.avatar.window_open = options.avatar_window;
+    if let Some(yaw) = options.silhouette {
+        session.editor.view.silhouette.show = true;
+        session.editor.view.silhouette.yaw = yaw;
+    }
     let looks = &mut session.editor.avatar.appearance;
     if let Some((style, length, fringe)) = options.hair {
         looks.hair.style = style;
@@ -404,6 +474,8 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let (mut jitter, mut jitter_previous): (Vec<f32>, Option<Vec<glam::Vec3>>) = (Vec::new(), None);
     let mut jitter_where = String::new();
     let mut ready_since: Option<u32> = None;
+    // `--drag`: the cloth when the button went down.
+    let mut drag_from: Option<Vec<Vec3>> = None;
     let mut fabric_applied = options.fabric.is_none()
         && !args
             .iter()
@@ -472,6 +544,37 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         let freed: Vec<egui::TextureId> = full_output.textures_delta.free.drain().collect();
         let mut ui_output = ui_output.unwrap_or_default();
         ui_output.commands.append(&mut pending);
+        if let Some(drag) = options.drag
+            && let Some(since) = ready_since
+            && let Some(scene) = &mut ui_output.scene
+        {
+            let k = i64::from(frame) - i64::from(since) - i64::from(drag.start);
+            if drag.input(k, scene) {
+                if k == 0 {
+                    drag_from = Some(session.topology.mesh().positions.clone());
+                }
+                if k == i64::from(drag.frames + drag.hold) {
+                    drag_report(&session, drag_from.as_deref(), "let go");
+                }
+            }
+            let after = k - i64::from(drag.frames + drag.hold);
+            if after > 0 && after % 15 == 0 && after <= 300 {
+                drag_report(
+                    &session,
+                    drag_from.as_deref(),
+                    &format!("{:.1} s after letting go", after as f32 / 30.0),
+                );
+            }
+        }
+        if let Some(drag) = options.canvas_drag
+            && let Some(since) = ready_since
+            && let Some(canvas) = &mut ui_output.canvas
+        {
+            drag.input(
+                i64::from(frame) - i64::from(since) - i64::from(drag.start),
+                canvas,
+            );
+        }
         let inputs = (ui_output.canvas, ui_output.scene);
         session.update(ui_output, 1.0 / 30.0);
         if !fabric_applied && frame > 1 && !session.busy() {
@@ -821,6 +924,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             }
         );
     }
+    if options.drag.is_some() {
+        drag_report(&session, drag_from.as_deref(), "at the end");
+    }
     if std::env::var_os("CLO360_OVERLAP_DEBUG").is_some() {
         overlap_report(&session);
     }
@@ -1128,4 +1234,38 @@ fn drift_report(session: &Session) {
         );
     }
     println!("{line}");
+}
+
+/// How `--drag` moved the cloth: how much of it and how far.
+fn drag_report(session: &Session, from: Option<&[Vec3]>, when: &str) {
+    let Some(from) = from else {
+        println!("drag {when}: the drag never started");
+        return;
+    };
+    let now = &session.topology.mesh().positions;
+    if now.len() != from.len() {
+        println!("drag {when}: the cloth was rebuilt");
+        return;
+    }
+    let moved: Vec<f32> = now.iter().zip(from).map(|(a, b)| a.distance(*b)).collect();
+    let count = |limit: f32| moved.iter().filter(|&&d| d > limit).count();
+    let (fall, lift) = now.iter().zip(from).fold((0.0f32, 0.0f32), |(f, l), (a, b)| {
+        (f.max(b.y - a.y), l.max(a.y - b.y))
+    });
+    println!(
+        "drag {when}: max {:.1} mm, moved > 5 mm: {}, > 20 mm: {}, > 50 mm: {} of {} vertices; \
+         largest drop {:.1} mm, lift {:.1} mm",
+        moved.iter().fold(0.0f32, |a, &b| a.max(b)) * 1000.0,
+        count(0.005),
+        count(0.02),
+        count(0.05),
+        moved.len(),
+        fall * 1000.0,
+        lift * 1000.0
+    );
+    let stats = &session.editor.simulation.stats;
+    println!(
+        "  last step: {} cloth contacts, {} put back through cloth, {} body stops",
+        stats.cloth_contacts, stats.cloth_crossings, stats.body_stops
+    );
 }

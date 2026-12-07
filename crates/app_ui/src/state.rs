@@ -2,7 +2,7 @@
 
 use avatar::{Appearance, BodyParams, FitReport, Measure, Measurements, PoseParams};
 use cad_core::{DocumentChange, FabricId, PieceId};
-use topology_sync::{SolverSettings, SolverStats};
+use topology_sync::{GrabSettings, SolverSettings, SolverStats};
 
 use crate::viewport::ViewportInput;
 
@@ -36,6 +36,41 @@ pub struct ViewOptions {
     pub strain_limit_percent: f32,
     /// Clearance shown as fully blue in the fit map, in millimetres.
     pub fit_range_mm: f32,
+    /// The avatar drawn flat behind the pattern in the 2D view.
+    pub silhouette: SilhouetteView,
+}
+
+/// The avatar's silhouette in the 2D view, at true size, to draft round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SilhouetteView {
+    pub show: bool,
+    /// Which way it is seen from: degrees round the body from its front
+    /// (90: from the body's left, 180: from behind).
+    pub yaw: f32,
+    /// Where the point on the floor under the body's centre lies on the
+    /// pattern, mm; `None` until it is first shown (then it is put next
+    /// to the pieces).
+    pub offset: Option<glam::Vec2>,
+}
+
+impl Default for SilhouetteView {
+    fn default() -> Self {
+        Self {
+            show: false,
+            yaw: 0.0,
+            offset: None,
+        }
+    }
+}
+
+impl SilhouetteView {
+    /// The quick views: name and angle.
+    pub const VIEWS: [(&'static str, f32); 4] = [
+        ("Front", 0.0),
+        ("Left", 90.0),
+        ("Back", 180.0),
+        ("Right", 270.0),
+    ];
 }
 
 impl Default for ViewOptions {
@@ -48,6 +83,7 @@ impl Default for ViewOptions {
             surface: SurfaceView::Fabric,
             strain_limit_percent: 10.0,
             fit_range_mm: 40.0,
+            silhouette: SilhouetteView::default(),
         }
     }
 }
@@ -284,6 +320,8 @@ impl Timeline {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimulationState {
     pub settings: SolverSettings,
+    /// The 3D move tool's soft selection.
+    pub grab: GrabSettings,
     /// Requested mesh resolution in mm. The application re-meshes (and
     /// resets the drape) when this differs from the current mesh.
     pub particle_distance: f32,
@@ -305,6 +343,7 @@ impl Default for SimulationState {
     fn default() -> Self {
         Self {
             settings: SolverSettings::default(),
+            grab: GrabSettings::default(),
             particle_distance: Self::DRAFT_MM,
             gpu_available: false,
             stats: SolverStats::default(),
@@ -465,6 +504,7 @@ impl Default for AvatarState {
     fn default() -> Self {
         Self {
             params: BodyParams::female(),
+            apply_saved_params: false,
             pose: PoseParams::default(),
             targets: [None; Measure::ALL.len()],
             dragging: false,
@@ -854,6 +894,9 @@ pub enum UiCommand {
     MirrorClone,
     /// Break the mirrored clone link for a piece.
     UnlinkClone(PieceId),
+    /// Whether a piece and its mirrored clone move as each other's mirror
+    /// image on the body (their shapes stay linked either way).
+    LinkCloneMovement(PieceId, bool),
     /// Delete the selected piece and its seams.
     DeletePiece,
     /// The Delete key: with the sewing tool, take the seam of the selected

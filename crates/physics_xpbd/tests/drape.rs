@@ -341,3 +341,171 @@ fn gpu_and_cpu_backends_agree() {
         "state was lost when switching backends: {difference} m"
     );
 }
+
+/// A square of cloth 30 cm across, flat at 1 m above a far-away floor.
+fn square() -> (PatternDocument, GarmentTopology) {
+    let mut document = PatternDocument::new();
+    let fabric = document.add_fabric("Test", [0.5; 3]);
+    let corners = [[0.0, 0.0], [300.0, 0.0], [300.0, 300.0], [0.0, 300.0]];
+    document.add_piece(
+        "Square",
+        cad_core::Outline::polygon(corners.map(cad_core::glam::Vec2::from)),
+        fabric,
+    );
+    let mut topology = GarmentTopology::default();
+    topology.rebuild(&document);
+    (document, topology)
+}
+
+#[test]
+fn settling_does_not_hold_back_a_falling_garment() {
+    // While a garment is sewn and settles, extra damping calms the
+    // panels' swinging; cloth falling into place as a whole still falls
+    // as fast as the air lets it (damped as a whole it sank at a metre a
+    // second at most).
+    let (document, mut topology) = square();
+    let settings = SolverSettings {
+        backend: SolverBackend::Cpu,
+        ..SolverSettings::default()
+    };
+    let ctx = SolverContext {
+        document: &document,
+        settings: &settings,
+        colliders: &[],
+        body: None,
+        body_mesh: None,
+        ground: -100.0,
+        dt: DT,
+    };
+    let mut solver = XpbdSolver::new();
+    solver.rebind(topology.mesh(), &ctx);
+    let height = |topology: &GarmentTopology| {
+        let p = &topology.mesh().positions;
+        p.iter().map(|p| p.y).sum::<f32>() / p.len() as f32
+    };
+    // Gravity is fully on from 1.25 closure times, 1 s; the settling
+    // damping is strongest then.
+    for _ in 0..29 {
+        solver.step(topology.mesh_mut(), &ctx);
+    }
+    let before = height(&topology);
+    solver.step(topology.mesh_mut(), &ctx);
+    let start = height(&topology);
+    let speed = (before - start) / DT;
+    for _ in 0..15 {
+        solver.step(topology.mesh_mut(), &ctx);
+    }
+    let fallen = start - height(&topology);
+    // Falling through air alone, from that speed.
+    let (c, t, g) = (settings.damping, 15.0 * DT, 9.81);
+    let fade = 1.0 - (-c * t).exp();
+    let expected = speed * fade / c + g / c * (t - fade / c);
+    assert!(
+        (fallen - expected).abs() < 0.05 * expected,
+        "fell {fallen} m in 0.5 s, through air alone {expected} m"
+    );
+}
+
+#[test]
+fn the_move_tool_takes_a_patch_along_with_less_and_less_towards_its_edge() {
+    for backend in [SolverBackend::Cpu, SolverBackend::Contact, SolverBackend::Global] {
+        let (document, mut topology) = square();
+        let settings = SolverSettings {
+            backend,
+            seam_closure_time: 0.0,
+            gravity: Vec3::ZERO,
+            ..SolverSettings::default()
+        };
+        let ctx = SolverContext {
+            document: &document,
+            settings: &settings,
+            colliders: &[],
+            body: None,
+            body_mesh: None,
+            ground: -100.0,
+            dt: DT,
+        };
+        let mut solver = XpbdSolver::new();
+        solver.rebind(topology.mesh(), &ctx);
+        let start: Vec<Vec3> = topology.mesh().positions.clone();
+        let centre = start.iter().copied().sum::<Vec3>() / start.len() as f32;
+        // The triangle nearest the middle of the square.
+        let mesh = topology.mesh();
+        let triangle = (0..mesh.indices.len() / 3)
+            .map(|t| mesh.triangle(t as u32))
+            .min_by(|a, b| {
+                let d = |t: &[u32; 3]| {
+                    t.iter()
+                        .map(|&v| start[v as usize].distance(centre))
+                        .sum::<f32>()
+                };
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap();
+        let point = triangle
+            .iter()
+            .map(|&v| start[v as usize])
+            .sum::<Vec3>()
+            / 3.0;
+        let settings_grab = topology_sync::GrabSettings {
+            falloff: 0.1,
+            ..Default::default()
+        };
+        solver.begin_grab(&topology_sync::Grab {
+            triangle,
+            point,
+            settings: settings_grab,
+        });
+        // A pull out of the cloth's plane by 4 cm.
+        let normal = topology.mesh().normals[triangle[0] as usize].normalize();
+        let lift = normal * 0.04;
+        solver.move_grab(point + lift);
+        for _ in 0..30 {
+            solver.step(topology.mesh_mut(), &ctx);
+        }
+        let positions = &topology.mesh().positions;
+        let moved = |i: usize| (positions[i] - start[i]).dot(normal);
+        let near = (0..start.len())
+            .min_by(|&a, &b| start[a].distance(point).total_cmp(&start[b].distance(point)))
+            .unwrap();
+        let ring = (0..start.len())
+            .min_by(|&a, &b| {
+                (start[a].distance(point) - 0.07)
+                    .abs()
+                    .total_cmp(&(start[b].distance(point) - 0.07).abs())
+            })
+            .unwrap();
+        assert!(
+            moved(near) > 0.03,
+            "{backend:?}: the middle goes with the hand ({} m)",
+            moved(near)
+        );
+        assert!(
+            moved(ring) > 0.003 && moved(ring) < moved(near),
+            "{backend:?}: the edge of the selection goes a bit ({} m of {} m)",
+            moved(ring),
+            moved(near)
+        );
+        let moving = (0..start.len()).filter(|&i| moved(i) > 0.005).count();
+        assert!(
+            moving > 20,
+            "{backend:?}: a patch of cloth moves, not a point ({moving} vertices)"
+        );
+        // Let go: nothing holds it any more.
+        solver.clear_grab();
+        let held = topology.mesh().positions.clone();
+        let settings = SolverSettings {
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            ..settings
+        };
+        let ctx = SolverContext {
+            settings: &settings,
+            ..ctx
+        };
+        for _ in 0..5 {
+            solver.step(topology.mesh_mut(), &ctx);
+        }
+        let dropped = topology.mesh().positions[near].y < held[near].y - 0.01;
+        assert!(dropped, "{backend:?}: let go, the cloth falls");
+    }
+}

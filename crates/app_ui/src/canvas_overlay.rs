@@ -40,6 +40,8 @@ pub fn show(
         selected_guide(ui, rect, document, editor, output, &to_screen);
     }
 
+    silhouette_controls(ui, rect, editor);
+
     match editor.canvas_tool {
         CanvasTool::SketchLine | CanvasTool::SketchSpline => {
             sketch(ui, &painter, rect, editor, &to_screen);
@@ -618,6 +620,63 @@ fn split_length_angle(input: &str) -> Vec<&str> {
         None if input.trim().is_empty() => Vec::new(),
         None => vec![input.trim()],
     }
+}
+
+/// The avatar silhouette's switch and view in the top right corner of the
+/// 2D view.
+fn silhouette_controls(ui: &mut egui::Ui, rect: Rect, editor: &mut EditorState) {
+    use crate::state::SilhouetteView;
+    let view = &mut editor.view.silhouette;
+    egui::Area::new(ui.id().with("silhouette controls"))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::RIGHT_TOP)
+        .fixed_pos(rect.right_top() + vec2(-8.0, 8.0))
+        .constrain_to(rect)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.toggle_value(&mut view.show, "Avatar silhouette")
+                            .on_hover_text(
+                                "The avatar at true size behind the pattern, to draft \
+                                 the garment round the body",
+                            );
+                        if !view.show {
+                            return;
+                        }
+                        ui.separator();
+                        for (name, yaw) in SilhouetteView::VIEWS {
+                            let current = (view.yaw - yaw).rem_euclid(360.0) < 0.5;
+                            if ui
+                                .selectable_label(current, name)
+                                .on_hover_text(format!("Seen from the {}", name.to_lowercase()))
+                                .clicked()
+                            {
+                                view.yaw = yaw;
+                            }
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut view.yaw)
+                                .speed(1.0)
+                                .range(-360.0..=720.0)
+                                .suffix("°"),
+                        )
+                        .on_hover_text("Turn the view round the body: drag or type an angle");
+                        view.yaw = view.yaw.rem_euclid(360.0);
+                        if ui
+                            .small_button("⟲")
+                            .on_hover_text("Put the silhouette back next to the pieces")
+                            .clicked()
+                        {
+                            view.offset = None;
+                        }
+                    });
+                    if view.show {
+                        ui.weak("Drag it where no piece is to move it");
+                    }
+                });
+        });
 }
 
 #[cfg(test)]

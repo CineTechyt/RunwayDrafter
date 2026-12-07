@@ -17,9 +17,11 @@ pub mod measure;
 pub mod model;
 pub mod motion;
 pub mod pose;
+pub mod silhouette;
 mod skinning;
 
 pub use arrange::arrange_around;
+pub use silhouette::Silhouette;
 pub use field::{FieldOptions, distance_field, distance_field_within};
 pub use fit::{FitReport, fit, fit_all};
 pub use look::{Appearance, Hair, HairStyle, Head, LookMesh};

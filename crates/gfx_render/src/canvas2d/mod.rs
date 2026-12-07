@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2};
 
 pub use batch::{CanvasBatch, CanvasVertex};
-pub use scene::{CanvasOverlay, LineHighlight};
+pub use scene::{CanvasOverlay, CanvasSilhouette, LineHighlight};
 
 use crate::camera::Camera2D;
 use crate::context::GpuContext;

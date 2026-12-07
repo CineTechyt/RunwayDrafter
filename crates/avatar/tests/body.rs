@@ -617,3 +617,23 @@ fn areas_drawn_on_the_torso_flatten_true_to_length() {
     let r = right.runs.iter().find(|r| r.line == middle_id).unwrap();
     assert!(l.from.same(&r.to) && l.to.same(&r.from));
 }
+
+#[test]
+fn the_shoulder_line_ends_at_the_neck_not_the_chin() {
+    // Garments are started above the shoulders; over the neck the chin
+    // and jaw are higher still, and a front measured against them started
+    // a hand's width too high and folded over the chest as it was sewn.
+    let model = model();
+    for params in [BodyParams::female(), BodyParams::male()] {
+        let rest = model.build(&params);
+        let body = model.pose(&rest, &avatar::PoseParams::default().to_pose(&model, &rest));
+        let neck = body.neck_side().expect("a neck");
+        assert!((0.04..0.11).contains(&neck), "the neck begins {neck} m out");
+        let middle = body.shoulder_surface(0.0).unwrap();
+        let shoulder = body.shoulder_surface(neck + 0.01).unwrap();
+        assert!(
+            middle - shoulder < 0.02,
+            "over the neck {middle} m, on the shoulder {shoulder} m"
+        );
+    }
+}

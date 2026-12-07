@@ -8,7 +8,7 @@ use glam::{Vec3, Vec3A};
 use physics_collision::{ClothContacts, ContactParams};
 use rayon::prelude::*;
 use topology_sync::{
-    ClothSolver, DistanceField, GarmentMesh, SolverBackend, SolverContext, SolverStats,
+    ClothSolver, DistanceField, GarmentMesh, Grab, SolverBackend, SolverContext, SolverStats,
 };
 
 use crate::cpu::{self, Ellipsoid, State, SubstepParams};
@@ -40,6 +40,14 @@ const PUSH_DEPTH: f32 = 0.01;
 /// How far the global solver's cloth may always be moved back when it is
 /// found on the wrong side of other cloth, metres (see `step_global`).
 const MIN_PUT_BACK: f32 = 0.003;
+
+/// Extra damping while a garment is sewn and settles, 1/s (see
+/// `XpbdSolver::settling_damping`). At 8/s on top of the usual 1.5/s a
+/// swing loses most of its speed within a tenth of a second. For the
+/// explicit solver (the editor's) only: the global one picks its step
+/// count from how far the cloth moves, and damped, it took too few to
+/// hold stiff cloth to its length.
+const SETTLING_DAMPING: f32 = 8.0;
 
 /// XPBD cloth solver with a CPU backend and, when a device is supplied, a
 /// compute-shader backend. The backend is chosen per step from
@@ -77,15 +85,12 @@ pub struct XpbdSolver {
     motion_on_gpu: bool,
     /// GPU particle buffers match `state` (false after CPU steps).
     gpu_current: bool,
-    /// Soft area grab: vertex, target, influence radius and per-step strength.
-    grab: Option<(u32, Vec3A, f32, f32)>,
-    /// The cloth the grab moves, with how much of the move each vertex
-    /// gets: found along the fabric from the grabbed vertex.
-    grab_patch: Vec<(u32, f32)>,
-    /// The vertices held in the hand (the middle of the patch) and their
-    /// own inverse masses: while held they are immovable to the solver,
-    /// so the cloth around follows them rather than pulling them back.
-    grab_held: Vec<(u32, f32)>,
+    /// The move tool's hold on the cloth.
+    pull: Option<Pull>,
+    /// Vertex → the piece of cloth it belongs to (pieces sewn together
+    /// are one), for damping (see [`XpbdSolver::damp`]).
+    components: Vec<u32>,
+    component_count: usize,
     /// Vertex → neighbours along the fabric (triangle edges, with their
     /// cut length in metres, and stitches, of length zero).
     fabric_graph: Vec<Vec<(u32, f32)>>,
@@ -289,8 +294,7 @@ impl XpbdSolver {
         }
         let mut layers = vec![0u32; mesh.vertex_count()];
         for span in &mesh.pieces {
-            let layer = 2 * piece(span.piece).map_or(0, |piece| piece.layer)
-                + u32::from(on_top.contains(&span.piece));
+            let layer = contact_layer(ctx.document, span.piece, &on_top);
             layers[span.vertices.start as usize..span.vertices.end as usize].fill(layer);
         }
         let triangles: Vec<[u32; 3]> = mesh.indices.as_chunks::<3>().0.to_vec();
@@ -459,6 +463,19 @@ impl XpbdSolver {
         1.0 - t * t * (3.0 - 2.0 * t)
     }
 
+    /// Extra velocity decay, 1/s, while a new garment is sewn and settles:
+    /// [`SETTLING_DAMPING`] until the seams are shut and gravity is fully
+    /// on (125 % of the closure time), then fading out by three closure
+    /// times. Without it the panels swung about the body for seconds
+    /// after sewing; once settled, the garment moves as freely as before.
+    fn settling_damping(seconds: f32, closure_time: f32) -> f32 {
+        if closure_time <= 0.0 {
+            return 0.0;
+        }
+        let t = ((seconds / closure_time - 1.25) / 1.75).clamp(0.0, 1.0);
+        SETTLING_DAMPING * (1.0 - t * t * (3.0 - 2.0 * t))
+    }
+
     /// Fraction of gravity applied at `seconds` into the seam closure.
     ///
     /// Until the seams hold the garment together nothing keeps the loose
@@ -477,11 +494,10 @@ impl XpbdSolver {
 impl ClothSolver for XpbdSolver {
     fn rebind(&mut self, mesh: &GarmentMesh, ctx: &SolverContext<'_>) {
         self.model = Model::build(mesh, ctx.document);
-        self.fabric_graph = fabric_graph(mesh);
-        self.grab_patch.clear();
-        // The new model has everyone's own mass again.
-        self.grab_held.clear();
-        self.grab = None;
+        self.fabric_graph = topology_sync::fabric_graph(mesh);
+        (self.components, self.component_count) = components(&self.fabric_graph);
+        // The vertices are new.
+        self.pull = None;
         self.state = State::at_rest(mesh.positions.iter().map(|&p| Vec3A::from(p)));
         self.set_colliders(ctx);
         self.seam_clock = 0.0;
@@ -499,8 +515,6 @@ impl ClothSolver for XpbdSolver {
         // Seam rest lengths are re-measured from the current gaps, so the
         // closure restarts from where the seams are now.
         self.model = Model::build(mesh, ctx.document);
-        self.grab_held.clear();
-        self.grab = None;
         self.set_colliders(ctx);
         self.seam_clock = 0.0;
         self.bind_gpu();
@@ -526,35 +540,46 @@ impl ClothSolver for XpbdSolver {
         self.motion_on_gpu = false;
     }
 
-    fn set_grab(&mut self, vertex: u32, position: Vec3, radius: f32, strength: f32) {
-        if self
-            .grab
-            .is_none_or(|(v, _, r, _)| v != vertex || r != radius)
-        {
-            self.release_held();
-            self.grab_patch = grab_patch(&self.fabric_graph, vertex, radius.max(0.01));
-            for &(index, weight) in &self.grab_patch {
-                if weight >= 0.5
-                    && let Some(w) = self.model.inverse_mass.get_mut(index as usize)
-                {
-                    self.grab_held.push((index, *w));
-                    *w = 0.0;
-                }
-            }
+    fn begin_grab(&mut self, grab: &Grab) {
+        self.pull_motion_from_gpu();
+        self.gpu_current = false;
+        let point = Vec3A::from(grab.point);
+        let positions: Vec<Vec3> = self.state.positions.iter().map(|&p| p.into()).collect();
+        let inverse_mass = &self.model.inverse_mass;
+        let vertices: Vec<(u32, f32, Vec3A)> =
+            topology_sync::soft_selection(&self.fabric_graph, &positions, grab)
+                .into_iter()
+                .filter(|&(i, _)| inverse_mass.get(i as usize).is_some_and(|&w| w > 0.0))
+                .map(|(i, w)| (i, w, self.state.positions[i as usize]))
+                .collect();
+        let total: f32 = vertices.iter().map(|v| v.1).sum();
+        self.pull = (total > 0.0).then(|| Pull {
+            vertices,
+            stiffness: PULL_STIFFNESS / total,
+            point,
+            wanted: Vec3A::ZERO,
+            offset: Vec3A::ZERO,
+        });
+    }
+
+    fn move_grab(&mut self, target: Vec3) {
+        if let Some(pull) = &mut self.pull {
+            pull.wanted = Vec3A::from(target) - pull.point;
         }
-        self.grab = Some((
-            vertex,
-            position.into(),
-            radius.max(0.01),
-            strength.clamp(0.01, 1.0),
-        ));
     }
 
     fn clear_grab(&mut self) {
         self.pull_motion_from_gpu();
-        self.release_held();
-        self.grab = None;
-        self.grab_patch.clear();
+        // Let go, the cloth carries on as it was moving, but a quick flick
+        // of the mouse does not throw it.
+        if let Some(pull) = self.pull.take() {
+            for &(i, _, _) in &pull.vertices {
+                if let Some(v) = self.state.velocities.get_mut(i as usize) {
+                    *v = v.clamp_length_max(MAX_RELEASE_SPEED);
+                }
+            }
+            self.gpu_current = false;
+        }
     }
 
     fn step(&mut self, mesh: &mut GarmentMesh, ctx: &SolverContext<'_>) -> bool {
@@ -587,11 +612,13 @@ impl ClothSolver for XpbdSolver {
             .map(|i| {
                 let seconds = self.seam_clock + i as f32 * h;
                 let seam_gap = Self::seam_gap(seconds, settings.seam_closure_time);
+                let damping_rate = settings.damping.max(0.0)
+                    + Self::settling_damping(seconds, settings.seam_closure_time);
                 SubstepParams {
                     h,
                     gravity: Vec3A::from(settings.gravity)
                         * Self::gravity_ramp(seconds, settings.seam_closure_time),
-                    damping: (-settings.damping.max(0.0) * h).exp(),
+                    damping: (-damping_rate * h).exp(),
                     seam_gap,
                     // While the seams are being pulled shut the panels must be
                     // free to slide around the body into place; friction that
@@ -607,18 +634,21 @@ impl ClothSolver for XpbdSolver {
             })
             .collect();
 
+        let springs = self.advance_pull(ctx.dt);
         if settings.backend == SolverBackend::Global {
-            self.step_global(ctx, &substeps);
+            self.step_global(ctx, &substeps, &springs);
             return self.finish_step(mesh, &substeps, started, "CPU · global");
         }
         if settings.backend == SolverBackend::Contact {
-            self.step_contact(ctx, &substeps);
+            self.step_contact(ctx, &substeps, &springs);
             return self.finish_step(mesh, &substeps, started, "CPU · contact (VBD + OGC)");
         }
 
         let mut ran_on_gpu = false;
         #[cfg(feature = "gpu")]
+        // While cloth is held the CPU steps: the shader knows no springs.
         if settings.backend == SolverBackend::Gpu
+            && springs.is_empty()
             && let Some(gpu) = &mut self.gpu
         {
             if !self.gpu_current {
@@ -633,14 +663,22 @@ impl ClothSolver for XpbdSolver {
         }
         if !ran_on_gpu {
             self.pull_motion_from_gpu();
+            let air = (-settings.damping.max(0.0) * h).exp();
             for params in &substeps {
+                // The air's share of the damping on all motion, the
+                // settling share on motion within the cloth.
+                self.damp_relative((params.damping / air).min(1.0));
+                self.pull_velocities(&springs, params.h);
                 cpu::substep(
                     &self.model,
                     &mut self.state,
                     &self.colliders,
                     self.body.as_deref(),
                     self.contacts.planes(),
-                    params,
+                    &SubstepParams {
+                        damping: params.damping.max(air),
+                        ..*params
+                    },
                     &mut self.scratch,
                 );
             }
@@ -666,12 +704,77 @@ impl ClothSolver for XpbdSolver {
 }
 
 impl XpbdSolver {
-    /// Lets go of the held cloth: it has its own mass again.
-    fn release_held(&mut self) {
-        for (index, w) in self.grab_held.drain(..) {
-            if let Some(slot) = self.model.inverse_mass.get_mut(index as usize) {
-                *slot = w;
+    /// Takes the velocities' motion relative to their piece of cloth's
+    /// mean motion by `factor`: a swing is calmed, a garment falling into
+    /// place as a whole is not held back. For the extra damping while a
+    /// garment settles: applied to all motion it held falling cloth to a
+    /// metre a second, sinking as through honey. (Air's own drag, which
+    /// does slow a falling garment and also calms one bouncing on the
+    /// shoulders as a whole, is applied to all motion.)
+    fn damp_relative(&mut self, factor: f32) {
+        if factor >= 1.0 {
+            return;
+        }
+        let velocities = &mut self.state.velocities;
+        let inverse_mass = &self.model.inverse_mass;
+        if self.components.len() != velocities.len() || inverse_mass.len() != velocities.len() {
+            for v in velocities.iter_mut() {
+                *v *= factor;
             }
+            return;
+        }
+        let mut sums = vec![(Vec3A::ZERO, 0.0f32); self.component_count];
+        for ((v, &w), &c) in velocities.iter().zip(inverse_mass).zip(&self.components) {
+            if w > 0.0 {
+                let sum = &mut sums[c as usize];
+                sum.0 += *v / w;
+                sum.1 += 1.0 / w;
+            }
+        }
+        let means: Vec<Vec3A> = sums
+            .iter()
+            .map(|&(momentum, mass)| {
+                if mass > 0.0 {
+                    momentum / mass
+                } else {
+                    Vec3A::ZERO
+                }
+            })
+            .collect();
+        for ((v, &w), &c) in velocities.iter_mut().zip(inverse_mass).zip(&self.components) {
+            if w > 0.0 {
+                let mean = means[c as usize];
+                *v = mean + (*v - mean) * factor;
+            }
+        }
+    }
+
+    /// The move tool's springs for this step: vertex, where it is pulled
+    /// and how hard. The held cloth goes after the cursor at a hand's
+    /// pace, not in a jump, so the fabric round it and the collisions
+    /// keep up.
+    fn advance_pull(&mut self, dt: f32) -> Vec<(u32, Vec3A, f32)> {
+        let Some(pull) = &mut self.pull else {
+            return Vec::new();
+        };
+        pull.offset += (pull.wanted - pull.offset).clamp_length_max(PULL_SPEED * dt);
+        pull.springs()
+    }
+
+    /// Pushes the held cloth's velocities towards the springs' goals over
+    /// a sub-step of `h`: implicit Euler of the spring alone, which holds
+    /// at any stiffness.
+    fn pull_velocities(&mut self, springs: &[(u32, Vec3A, f32)], h: f32) {
+        for &(i, goal, stiffness) in springs {
+            let i = i as usize;
+            let w = self.model.inverse_mass.get(i).copied().unwrap_or(0.0);
+            if w <= 0.0 {
+                continue;
+            }
+            let a = h * stiffness * w;
+            let x = self.state.positions[i];
+            let v = &mut self.state.velocities[i];
+            *v = (*v + (goal - x) * a) / (1.0 + h * a);
         }
     }
 }
@@ -679,7 +782,12 @@ impl XpbdSolver {
 impl XpbdSolver {
     /// One step with the global solver: a single implicit step for the
     /// whole frame.
-    fn step_global(&mut self, ctx: &SolverContext<'_>, substeps: &[SubstepParams]) {
+    fn step_global(
+        &mut self,
+        ctx: &SolverContext<'_>,
+        substeps: &[SubstepParams],
+        springs: &[(u32, Vec3A, f32)],
+    ) {
         self.pull_motion_from_gpu();
         self.gpu_current = false;
         let settings = ctx.settings;
@@ -725,6 +833,7 @@ impl XpbdSolver {
                 } else {
                     &[]
                 },
+                pull: springs,
             };
             self.global.step(&mut self.state, &input);
             let step = self.global.stats;
@@ -814,7 +923,12 @@ impl XpbdSolver {
 
     /// One step with the contact solver: fewer, implicit sub-steps, each
     /// iterated, with contact found inside them.
-    fn step_contact(&mut self, ctx: &SolverContext<'_>, substeps: &[SubstepParams]) {
+    fn step_contact(
+        &mut self,
+        ctx: &SolverContext<'_>,
+        substeps: &[SubstepParams],
+        springs: &[(u32, Vec3A, f32)],
+    ) {
         self.pull_motion_from_gpu();
         self.gpu_current = false;
         let settings = ctx.settings;
@@ -849,6 +963,7 @@ impl XpbdSolver {
                 self_collision: settings.self_collision,
                 body_lag: h * (count - 1 - index) as f32,
                 colliders: &self.colliders,
+                pull: springs,
             };
             self.ogc.substep(&self.model, &mut self.state, &input);
             let s = self.ogc.stats;
@@ -900,35 +1015,6 @@ impl XpbdSolver {
         for (out, p) in mesh.positions.iter_mut().zip(&self.state.positions) {
             *out = (*p).into();
         }
-        if let Some((vertex, target, _, strength)) = self.grab
-            && let Some(center) = self.state.positions.get(vertex as usize).copied()
-        {
-            // The patch goes part of the way to the cursor, but never more
-            // than a little per step: the fabric around it and the cloth
-            // collision keep up, and a hard pull cannot drag the cloth
-            // through itself.
-            let _ = strength;
-            // The cloth in the hand goes with the cursor, but never more
-            // than a little per step: the fabric around it and the cloth
-            // collision keep up, and a hard pull cannot drag the cloth
-            // through itself or the body.
-            let shift = (target - center).clamp_length_max(MAX_GRAB_SHIFT);
-            if shift.length_squared() > 1e-12 {
-                for &(index, weight) in &self.grab_patch {
-                    let index = index as usize;
-                    let Some(position) = self.state.positions.get_mut(index) else {
-                        continue;
-                    };
-                    *position += shift * weight;
-                    self.state.previous[index] = *position;
-                    self.state.velocities[index] = Vec3A::ZERO;
-                    if let Some(out) = mesh.positions.get_mut(index) {
-                        *out = (*position).into();
-                    }
-                }
-                mesh.recompute_normals();
-            }
-        }
         self.stats.backend = backend;
         self.stats.seam_gap = substeps.last().map_or(0.0, |p| p.seam_gap);
         self.stats.step_ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -936,76 +1022,99 @@ impl XpbdSolver {
     }
 }
 
-/// How far a grab moves the cloth in one step at most, metres.
-const MAX_GRAB_SHIFT: f32 = 0.012;
+/// The move tool's hand: how stiffly the held cloth is kept to where it
+/// is pulled, N/m, shared over the soft selection by weight. A whole
+/// garment's weight (7 N for jeans) moves it by a few millimetres.
+const PULL_STIFFNESS: f32 = 3000.0;
+/// How fast the held cloth goes after the cursor at most, m/s.
+const PULL_SPEED: f32 = 1.0;
+/// The held cloth is let go at this speed at most, m/s.
+const MAX_RELEASE_SPEED: f32 = 1.0;
 
-/// Every vertex's neighbours along the fabric: the edges of its triangles,
-/// with their length as cut, and the vertices it is stitched to.
-fn fabric_graph(mesh: &GarmentMesh) -> Vec<Vec<(u32, f32)>> {
-    let mut graph: Vec<Vec<(u32, f32)>> = vec![Vec::new(); mesh.vertex_count()];
-    let mut link = |a: u32, b: u32, length: f32| {
-        if let Some(list) = graph.get_mut(a as usize)
-            && !list.iter().any(|&(n, _)| n == b)
-        {
-            list.push((b, length));
-        }
-    };
-    for triangle in mesh.indices.chunks_exact(3) {
-        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-            let (a, b) = (triangle[a], triangle[b]);
-            let length = mesh.pattern_positions[a as usize]
-                .distance(mesh.pattern_positions[b as usize])
-                * 1e-3;
-            link(a, b, length);
-            link(b, a, length);
-        }
-    }
-    for stitch in &mesh.stitches {
-        link(stitch.a, stitch.b, 0.0);
-        link(stitch.b, stitch.a, 0.0);
-    }
-    graph
+/// The move tool's hold (as CLO's soft-selection pinching): every vertex
+/// of the selection is pulled by a spring to where it was taken hold of,
+/// plus its share of how far the hand has moved since. The middle goes
+/// all the way, the edge less and less, and the cloth round it follows
+/// through the fabric; gravity, the body and other cloth go on acting on
+/// all of it.
+#[derive(Debug, Clone)]
+struct Pull {
+    /// Vertex, its share of the move (0–1) and where it was taken hold of.
+    vertices: Vec<(u32, f32, Vec3A)>,
+    /// Spring stiffness per unit of share, N/m.
+    stiffness: f32,
+    /// The point that was clicked.
+    point: Vec3A,
+    /// How far the cursor has taken the point...
+    wanted: Vec3A,
+    /// ...and how far the hand has got.
+    offset: Vec3A,
 }
 
-/// The cloth within `radius` of `vertex` along the fabric (not through the
-/// air: a layer behind, or the other side of a fold, stays put), each with
-/// its share of the move: the inner part moves as one, the rest less and
-/// less towards the edge.
-fn grab_patch(graph: &[Vec<(u32, f32)>], vertex: u32, radius: f32) -> Vec<(u32, f32)> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
-    if vertex as usize >= graph.len() {
-        return Vec::new();
+impl Pull {
+    fn springs(&self) -> Vec<(u32, Vec3A, f32)> {
+        self.vertices
+            .iter()
+            .map(|&(i, w, anchor)| (i, anchor + self.offset * w, self.stiffness * w))
+            .collect()
     }
-    let mut distance = vec![f32::INFINITY; graph.len()];
-    let mut queue = BinaryHeap::new();
-    distance[vertex as usize] = 0.0;
-    // Distances in micrometres, as integers, for the heap.
-    queue.push(Reverse((0u64, vertex)));
-    while let Some(Reverse((d, v))) = queue.pop() {
-        let d = d as f32 * 1e-6;
-        if d > distance[v as usize] {
+}
+
+/// Every vertex's piece of cloth: connected along the fabric or by
+/// stitches. Returns the ids and how many there are.
+fn components(graph: &[Vec<(u32, f32)>]) -> (Vec<u32>, usize) {
+    let mut id = vec![u32::MAX; graph.len()];
+    let mut count = 0u32;
+    let mut stack = Vec::new();
+    for start in 0..graph.len() {
+        if id[start] != u32::MAX {
             continue;
         }
-        for &(n, length) in &graph[v as usize] {
-            let next = d + length;
-            if next < radius && next < distance[n as usize] {
-                distance[n as usize] = next;
-                queue.push(Reverse(((next * 1e6) as u64, n)));
+        id[start] = count;
+        stack.push(start as u32);
+        while let Some(v) = stack.pop() {
+            for &(n, _) in &graph[v as usize] {
+                if id[n as usize] == u32::MAX {
+                    id[n as usize] = count;
+                    stack.push(n);
+                }
             }
         }
+        count += 1;
     }
-    let plateau = 0.35 * radius;
-    distance
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| d.is_finite())
-        .map(|(i, &d)| {
-            let t = ((d - plateau) / (radius - plateau)).clamp(0.0, 1.0);
-            (i as u32, 1.0 - t * t * (3.0 - 2.0 * t))
-        })
-        .filter(|&(_, w)| w > 0.0)
-        .collect()
+    (id, count as usize)
+}
+
+/// Steps of cloth contact layer per garment layer: room for the
+/// buttonhole side of a lap (two steps up) and for pieces lying under
+/// others (one step down each).
+const LAYER_STEPS: u32 = 4;
+
+/// The layer `piece` is kept in against other cloth. A piece lying under
+/// another it is sewn to (a pocket bag under the front, a facing under
+/// the bag, a fly shield) is a step below that piece: otherwise, being
+/// of the same garment layer, it is only kept from passing *through* the
+/// cloth, and slips round a free edge (the pocket opening) to the
+/// outside.
+fn contact_layer(
+    document: &cad_core::PatternDocument,
+    piece: cad_core::PieceId,
+    on_top: &[cad_core::PieceId],
+) -> u32 {
+    let mut id = piece;
+    let mut below = 0;
+    // A chain of pieces under pieces, never round in a circle.
+    while let Some(host) = document.piece(id).and_then(|p| p.placement.under) {
+        if host == piece || below >= LAYER_STEPS - 1 {
+            break;
+        }
+        id = host;
+        below += 1;
+    }
+    let Some(base) = document.piece(id) else {
+        return 0;
+    };
+    (LAYER_STEPS * base.layer + 2 * u32::from(on_top.contains(&id))).saturating_sub(below)
 }
 
 #[cfg(test)]
@@ -1013,9 +1122,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_grab_takes_the_connected_cloth_not_what_is_near_in_space() {
-        // Two strips of 30 vertices 1 cm apart along the fabric; the second
-        // strip lies right behind the first but is not connected to it.
+    fn pieces_under_others_are_kept_below_them() {
+        let mut doc = cad_core::PatternDocument::demo_top();
+        let (front, bag) = (doc.pieces()[0].id, doc.pieces()[1].id);
+        let facing = doc.duplicate_piece(bag, false).unwrap();
+        doc.piece_mut(bag).unwrap().placement.under = Some(front);
+        doc.piece_mut(facing).unwrap().placement.under = Some(bag);
+        let layer = |id| contact_layer(&doc, id, &[]);
+        assert_eq!(layer(front), LAYER_STEPS);
+        assert_eq!(layer(bag), LAYER_STEPS - 1);
+        assert_eq!(layer(facing), LAYER_STEPS - 2);
+        // Still above the garment worn under it.
+        assert!(layer(facing) > contact_layer(&doc, front, &[]) - LAYER_STEPS);
+        // A lap's buttonhole side stays above the other side.
+        assert_eq!(contact_layer(&doc, front, &[front]), LAYER_STEPS + 2);
+        // A circle of pieces under each other ends.
+        doc.piece_mut(front).unwrap().placement.under = Some(facing);
+        let _ = contact_layer(&doc, front, &[]);
+    }
+
+    #[test]
+    fn pieces_sewn_together_are_one_piece_of_cloth() {
+        // Two strips of 30 vertices, not connected: two pieces.
         let mut graph: Vec<Vec<(u32, f32)>> = vec![Vec::new(); 60];
         for strip in [0u32, 30] {
             for i in 0..29 {
@@ -1023,15 +1151,25 @@ mod tests {
                 graph[(strip + i + 1) as usize].push((strip + i, 0.01));
             }
         }
-        let patch = grab_patch(&graph, 0, 0.2);
-        assert!(
-            patch.iter().all(|&(v, _)| v < 30),
-            "the other strip stays put"
-        );
-        let weight = |v: u32| patch.iter().find(|p| p.0 == v).map_or(0.0, |p| p.1);
-        assert_eq!(weight(0), 1.0);
-        assert_eq!(weight(5), 1.0, "the inner part moves as one");
-        assert!(weight(12) > 0.0 && weight(12) < 1.0, "then less and less");
-        assert_eq!(weight(25), 0.0, "beyond the reach");
+        let (ids, count) = components(&graph);
+        assert_eq!(count, 2);
+        assert!(ids[..30].iter().all(|&c| c == ids[0]) && ids[30] != ids[0]);
+        // A stitch makes them one.
+        graph[0].push((30, 0.0));
+        graph[30].push((0, 0.0));
+        assert_eq!(components(&graph).1, 1);
+    }
+
+    #[test]
+    fn the_soft_selection_falls_off_towards_its_edge() {
+        let mut settings = topology_sync::GrabSettings::default();
+        assert_eq!(settings.weight(0.0), 1.0);
+        assert_eq!(settings.weight(settings.falloff), 0.0);
+        let half = settings.weight(0.5 * settings.falloff);
+        assert!((half - 0.5).abs() < 1e-4);
+        settings.power = -2.0;
+        assert!(settings.weight(0.5 * settings.falloff) > 0.8, "broad");
+        settings.power = 2.0;
+        assert!(settings.weight(0.5 * settings.falloff) < 0.1, "gathered");
     }
 }

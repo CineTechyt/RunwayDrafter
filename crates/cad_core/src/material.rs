@@ -63,6 +63,94 @@ pub struct FabricPhysics {
     pub thickness: f32,
 }
 
+/// The real-world ranges the 0..=1 sliders of [`FabricPhysics`] span, on a
+/// logarithmic scale: slider 0 is the first value, slider 1 the second.
+/// The solver reads the sliders through these, so a fabric given in real
+/// units (see [`FabricPhysics::from_measured`]) behaves like that cloth.
+pub mod ranges {
+    /// Tensile stiffness, N/m (force per metre of width at 100 % strain):
+    /// a loose knit near 30, canvas and rigid denim near 10 000.
+    pub const STRETCH: (f32, f32) = (30.0, 10_000.0);
+    /// Shear stiffness, N/m: woven cloth shears far more easily than it
+    /// stretches.
+    pub const SHEAR: (f32, f32) = (5.0, 2_000.0);
+    /// Bending rigidity of a 0.6 mm cloth, N·m: silk near 1e-6, heavy
+    /// denim near 3e-4. Thicker cloth bends harder, by the 1.5th power of
+    /// its thickness (see [`super::FabricPhysics::bending_rigidity`]).
+    pub const BENDING: (f32, f32) = (1e-6, 3e-4);
+    /// Thickness the bending slider describes, mm.
+    pub const BENDING_THICKNESS: f32 = 0.6;
+}
+
+fn from_log(slider: f32, (low, high): (f32, f32)) -> f32 {
+    low * (high / low).powf(slider.clamp(0.0, 1.0))
+}
+
+fn to_log(value: f32, (low, high): (f32, f32)) -> f32 {
+    ((value.max(1e-12) / low).ln() / (high / low).ln()).clamp(0.0, 1.0)
+}
+
+/// A fabric's mechanics as measured on the real cloth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasuredFabric {
+    /// Weight, g/m².
+    pub weight: f32,
+    /// Thickness, mm.
+    pub thickness: f32,
+    /// Tensile stiffness across (weft) and along (warp, down the
+    /// garment), N/m.
+    pub weft: f32,
+    pub warp: f32,
+    /// Shear stiffness, N/m.
+    pub shear: f32,
+    /// Bending rigidity, N·m.
+    pub bending: f32,
+}
+
+impl FabricPhysics {
+    /// The sliders for a cloth measured in real units.
+    pub fn from_measured(m: MeasuredFabric) -> Self {
+        let thickness = m.thickness.max(0.05);
+        Self {
+            density: m.weight,
+            stretch_weft: to_log(m.weft, ranges::STRETCH),
+            stretch_warp: to_log(m.warp, ranges::STRETCH),
+            shear: to_log(m.shear, ranges::SHEAR),
+            bending: to_log(
+                m.bending / (thickness / ranges::BENDING_THICKNESS).powf(1.5),
+                ranges::BENDING,
+            ),
+            thickness,
+        }
+    }
+
+    /// Tensile stiffness across, N/m.
+    pub fn weft_stiffness(&self) -> f32 {
+        from_log(self.stretch_weft, ranges::STRETCH)
+    }
+
+    /// Tensile stiffness along (down the garment), N/m.
+    pub fn warp_stiffness(&self) -> f32 {
+        from_log(self.stretch_warp, ranges::STRETCH)
+    }
+
+    /// Shear stiffness, N/m.
+    pub fn shear_stiffness(&self) -> f32 {
+        from_log(self.shear, ranges::SHEAR)
+    }
+
+    /// Bending rigidity, N·m.
+    pub fn bending_rigidity(&self) -> f32 {
+        from_log(self.bending, ranges::BENDING)
+            * (self.thickness.max(0.05) / ranges::BENDING_THICKNESS).powf(1.5)
+    }
+
+    /// Weight in ounces per square yard, as denim is sold.
+    pub fn ounces(&self) -> f32 {
+        self.density / 33.906
+    }
+}
+
 impl Default for FabricPhysics {
     fn default() -> Self {
         // Roughly a medium-weight cotton jersey.

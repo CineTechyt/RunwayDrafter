@@ -228,6 +228,65 @@ pub struct SolverContext<'a> {
     pub dt: f32,
 }
 
+/// How the move tool picks the cloth round the grabbed point (as CLO's
+/// soft-selection pinching).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GrabReach {
+    /// Along the fabric: only the layer that was clicked, and a fold's
+    /// other side only as far round as the cloth goes.
+    #[default]
+    Surface,
+    /// Everything within the distance in space, through layers.
+    Straight,
+}
+
+/// The move tool's soft selection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrabSettings {
+    /// How far round the grabbed point the cloth is taken along, metres.
+    pub falloff: f32,
+    /// How the share of the move falls off towards the edge, −2 to 2:
+    /// 0 a smooth bell, negative keeps more of the selection moving
+    /// together, positive gathers the pull round the grabbed point.
+    pub power: f32,
+    pub reach: GrabReach,
+}
+
+impl GrabSettings {
+    pub const FALLOFF_RANGE: std::ops::RangeInclusive<f32> = 0.005..=0.6;
+    pub const POWER_RANGE: std::ops::RangeInclusive<f32> = -2.0..=2.0;
+
+    /// The share of the move at `distance` from the grabbed point, 0–1.
+    pub fn weight(&self, distance: f32) -> f32 {
+        let falloff = self.falloff.max(1e-4);
+        if distance >= falloff {
+            return 0.0;
+        }
+        let t = (distance / falloff).clamp(0.0, 1.0);
+        let bell = 1.0 - t * t * (3.0 - 2.0 * t);
+        bell.powf(2f32.powf(self.power.clamp(-2.0, 2.0)))
+    }
+}
+
+impl Default for GrabSettings {
+    fn default() -> Self {
+        Self {
+            falloff: 0.12,
+            power: 0.0,
+            reach: GrabReach::Surface,
+        }
+    }
+}
+
+/// A grab with the move tool: where the cloth was taken hold of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grab {
+    /// The triangle that was clicked and the point on it (world space).
+    pub triangle: [u32; 3],
+    pub point: Vec3,
+    pub settings: GrabSettings,
+}
+
 pub trait ClothSolver {
     /// Called whenever the mesh topology was rebuilt or positions were
     /// reset: vertex indices are no longer valid. Rebuilds all constraints
@@ -242,11 +301,16 @@ pub trait ClothSolver {
     /// continue from `mesh.positions`, at rest, keeping everything else.
     fn set_positions(&mut self, mesh: &GarmentMesh);
 
-    /// Holds one cloth particle at a user-controlled world-space position
-    /// while an interactive 3D grab is active.
-    fn set_grab(&mut self, vertex: u32, position: Vec3, radius: f32, strength: f32);
+    /// Takes hold of the cloth for the move tool: the cloth round
+    /// `grab.point` (a soft selection) is held where it is and from now on
+    /// follows [`ClothSolver::move_grab`]. Replaces any earlier grab.
+    fn begin_grab(&mut self, grab: &Grab);
 
-    /// Releases the interactive grab constraint.
+    /// Where the grabbed point should be now; the held cloth follows, the
+    /// middle all the way, the edge of the selection less and less.
+    fn move_grab(&mut self, target: Vec3);
+
+    /// Lets go: the cloth falls and settles by itself.
     fn clear_grab(&mut self);
 
     /// Advances the simulation by `ctx.dt`, writing `mesh.positions`.

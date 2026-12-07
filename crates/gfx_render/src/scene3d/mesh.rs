@@ -211,6 +211,9 @@ pub enum SurfaceOverlay {
     /// body in metres. Red is `tight` or closer, blue is `loose` or
     /// further.
     Fit { tight: f32, loose: f32 },
+    /// The fabric, lit, with the cloth the move tool holds glowing by its
+    /// share of the move (the per-vertex value, 0–1).
+    Pinch,
 }
 
 impl SurfaceOverlay {
@@ -220,6 +223,7 @@ impl SurfaceOverlay {
             Self::Fabric => [0.0; 4],
             Self::Strain { limit } => [1.0, 0.0, limit.max(1e-6), 0.0],
             Self::Fit { tight, loose } => [2.0, loose.max(tight + 1e-6), tight, 0.0],
+            Self::Pinch => [3.0, 0.0, 0.0, 0.0],
         }
     }
 }

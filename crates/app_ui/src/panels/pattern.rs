@@ -40,7 +40,8 @@ impl Panel for PatternPropertiesPanel {
         let mut duplicate_mirrored = None;
         let mut create_mirrored_clone = false;
         let mut unlink_clone = false;
-        ui.horizontal(|ui| {
+        let mut link_movement = None;
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Duplicate")
                 .on_hover_text("Make an independent copy of this piece")
@@ -51,9 +52,21 @@ impl Panel for PatternPropertiesPanel {
             if let Some(other_id) = cx.document.piece(id).and_then(|p| p.mirrored_clone) {
                 let other_name = cx.document.piece(other_id).map_or("partner", |p| &p.name);
                 ui.label(format!("🔗 Mirrored clone of {other_name}"));
+                let mut linked = cx.document.mirrored_moves_linked(id);
                 if ui
-                    .small_button("Move independently")
-                    .on_hover_text("Break the mirrored-clone link permanently so both pieces can be moved and edited independently")
+                    .checkbox(&mut linked, "Mirror movement")
+                    .on_hover_text(
+                        "Arranging either piece on the body moves the other opposite it, \
+                         on the other side. Off: each is placed on its own, the shapes \
+                         stay linked. (In the 2D layout each piece always moves alone.)",
+                    )
+                    .changed()
+                {
+                    link_movement = Some(linked);
+                }
+                if ui
+                    .small_button("Unlink completely")
+                    .on_hover_text("Break the mirrored-clone link for good: both pieces are edited and moved independently")
                     .clicked()
                 {
                     unlink_clone = true;
@@ -73,6 +86,13 @@ impl Panel for PatternPropertiesPanel {
             cx.output
                 .commands
                 .push(crate::state::UiCommand::MirrorClone);
+            return;
+        }
+        if let Some(linked) = link_movement {
+            cx.editor.timeline.stop();
+            cx.output
+                .commands
+                .push(crate::state::UiCommand::LinkCloneMovement(id, linked));
             return;
         }
         if unlink_clone {

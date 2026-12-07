@@ -21,6 +21,21 @@ pub const ROW_SEAM: u32 = 2;
 /// the inside). Solvers that do not know it see a distance row between
 /// the wings (`rest`), which holds the angle but not which way.
 pub const ROW_FOLD: u32 = 4;
+/// A seam row sewn late: it stays open while the other seams close and
+/// shuts after them (see [`late_seam_gap`]).
+pub const ROW_LATE: u32 = 8;
+
+/// The seam gaps still open when late seams start to close: they wait
+/// until the others are this far shut, then close with them.
+pub const LATE_SEAM_START: f32 = 0.4;
+
+/// What is left of a late seam's gap when the others have `seam_gap`
+/// left: all of it down to [`LATE_SEAM_START`], then down to nothing as
+/// the others finish.
+#[inline]
+pub fn late_seam_gap(seam_gap: f32) -> f32 {
+    (seam_gap / LATE_SEAM_START).min(1.0)
+}
 
 /// Compliance of a closed stitch in m/N; effectively rigid.
 const SEAM_COMPLIANCE: f32 = 1e-7;
@@ -64,7 +79,12 @@ impl Row {
     /// from the initial gap down to the gap it closes to.
     #[inline]
     pub fn seam_rest(&self, seam_gap: f32) -> f32 {
-        self.fold_limit + (self.rest - self.fold_limit) * seam_gap
+        let gap = if self.flags & ROW_LATE != 0 {
+            late_seam_gap(seam_gap)
+        } else {
+            seam_gap
+        };
+        self.fold_limit + (self.rest - self.fold_limit) * gap
     }
 
     /// Bending rows stiffen past their fold limit; seams use the field for
@@ -276,6 +296,7 @@ impl Model {
         // The rest length starts at the current gap; the solver scales it to
         // zero over the seam closure time, reeling the edges together.
         let first_stitch = elements.len();
+        let late = late_seams(document);
         for stitch in &mesh.stitches {
             if stitch.a == stitch.b {
                 continue;
@@ -294,7 +315,11 @@ impl Model {
                 [1.0, -1.0, 0.0, 0.0],
                 gap.max(closed),
                 SEAM_COMPLIANCE,
-                ROW_SEAM,
+                if late.contains(&stitch.seam) {
+                    ROW_SEAM | ROW_LATE
+                } else {
+                    ROW_SEAM
+                },
             );
             element.rows[0].fold_limit = closed;
             elements.push(element);
@@ -372,9 +397,62 @@ fn colour(elements: Vec<Element>, particle_count: usize) -> (Vec<Element>, Vec<R
     (sorted, colours)
 }
 
+/// Seams that join a piece lying under another (a pocket facing, a fly
+/// shield) to the rest of the garment, other than through the pieces it
+/// lies under. They are sewn after the others: closed together, the
+/// garment's own seams drag the inner piece round the body by its edge
+/// while it is still loose, and pull it out through any opening in the
+/// piece over it (a pocket bag out of the pocket).
+pub fn late_seams(document: &PatternDocument) -> Vec<cad_core::SeamId> {
+    // Pieces linked by lying under one another, by their outermost piece.
+    let top = |mut id: cad_core::PieceId| {
+        for _ in 0..8 {
+            match document.piece(id).and_then(|p| p.placement.under) {
+                Some(host) if host != id => id = host,
+                _ => break,
+            }
+        }
+        id
+    };
+    let under = |id| document.piece(id).is_some_and(|p| p.placement.under.is_some());
+    document
+        .seams()
+        .iter()
+        .filter(|seam| {
+            let (a, b) = (seam.a.piece, seam.b.piece);
+            (under(a) || under(b)) && top(a) != top(b)
+        })
+        .map(|seam| seam.id)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seams_from_an_inner_piece_to_the_rest_of_the_garment_are_late() {
+        use cad_core::EdgeSpan;
+        let mut doc = PatternDocument::demo_top();
+        let (front, back) = (doc.pieces()[0].id, doc.pieces()[1].id);
+        let bag = doc.duplicate_piece(front, false).unwrap();
+        let facing = doc.duplicate_piece(front, false).unwrap();
+        doc.piece_mut(bag).unwrap().placement.under = Some(front);
+        doc.piece_mut(facing).unwrap().placement.under = Some(bag);
+        let e = |k| EdgeSpan::single(k);
+        let opening = doc.add_seam_spans((front, e(0)), (bag, e(0)), false);
+        let inside = doc.add_seam_spans((bag, e(1)), (facing, e(1)), false);
+        let side = doc.add_seam_spans((facing, e(2)), (back, e(2)), false);
+        let late = late_seams(&doc);
+        assert!(late.contains(&side));
+        assert!(!late.contains(&opening) && !late.contains(&inside));
+        // The garment's own seams are not.
+        assert!(doc.seams().iter().filter(|s| s.a.piece != bag && s.a.piece != facing && s.b.piece != bag && s.b.piece != facing).all(|s| !late.contains(&s.id)));
+        // A late seam stays open until the others are well on their way.
+        assert_eq!(late_seam_gap(1.0), 1.0);
+        assert_eq!(late_seam_gap(LATE_SEAM_START), 1.0);
+        assert_eq!(late_seam_gap(0.0), 0.0);
+    }
     use topology_sync::{GarmentTopology, TopologySync};
 
     fn demo() -> (PatternDocument, GarmentTopology) {

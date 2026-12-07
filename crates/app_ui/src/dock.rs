@@ -267,7 +267,7 @@ impl Panel for ScenePanel {
         let pen = &cx.editor.pen;
         let hint = match pen.tool {
             SceneTool::Orbit => {
-                "Drag to orbit · middle/right-drag to pan · scroll to zoom · click a piece to select"
+                "Drag the cloth to move it · drag beside it to orbit · middle/right-drag to pan · scroll to zoom · click a piece to select"
             }
             SceneTool::Place => {
                 "Drag a piece around the body · left/right moves around the body · up/down raises or lowers it"

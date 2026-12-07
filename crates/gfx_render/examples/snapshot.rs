@@ -36,6 +36,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         BodyParams::female()
     };
+    if let Ok(weight) = std::env::var("WEIGHT_CHECK") {
+        params.weight = weight.parse().unwrap_or(params.weight);
+        params.muscle = 0.92;
+        params.stature = 0.0;
+        params.scale = 1.059269;
+        params.morphs = [
+            0.0, 0.0, 1.0188943, 0.0, 0.0, 0.0, 0.7575275, 0.0, 0.0, 0.25013053,
+            -1.5545852, 0.0, 0.0, 0.5861799, 0.39995956, 0.39995956, 0.0, 0.0, 0.0, 0.0,
+        ];
+    }
     let body_model = BodyModel::load(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../assets/avatar/body.bin"
@@ -77,6 +87,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let rest = body_model.build(&params);
     let measurements = avatar::measure(&body_model, &rest);
+    if std::env::var("WEIGHT_CHECK").is_ok() {
+        println!("weight_check {:.3}", measurements.weight_kg);
+    }
     let (mut body, transforms) =
         body_model.pose_with_transforms(&rest, &pose_params.to_pose(&body_model, &rest));
     let mut field = std::sync::Arc::new(avatar::distance_field(

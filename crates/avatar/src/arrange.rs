@@ -230,6 +230,7 @@ pub fn arrange_around(
         }
     }
     let mut changes = Vec::new();
+    let neck_side = body.neck_side();
     for id in ids {
         let over = overlapping.contains(&id);
         let Some(piece) = document.piece_mut(id) else {
@@ -287,6 +288,9 @@ pub fn arrange_around(
         // ends under the arm.
         let top_band = high.y - 0.15 * (high.y - low.y);
         let reach = measurements.torso_half_width;
+        // The neckline lies in front of (or behind) the neck, not over
+        // anything: only the shoulders count.
+        let neck = neck_side.unwrap_or(0.0);
         let lift = piece
             .outline
             .points()
@@ -294,7 +298,7 @@ pub fn arrange_around(
             .filter(|point| point.position.y >= top_band)
             .filter_map(|point| {
                 let placed = arrangement.place(point.position);
-                if !centred && placed.x.abs() > reach {
+                if (!centred && placed.x.abs() > reach) || placed.x.abs() < neck {
                     return None;
                 }
                 Some(

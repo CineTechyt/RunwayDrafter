@@ -742,6 +742,10 @@ pub struct PatternPiece {
     /// geometry stay in sync (changes to one are mirrored to the other).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirrored_clone: Option<PieceId>,
+    /// With a mirrored clone: placed on the body on its own instead of as
+    /// the mirror image of its partner (the shapes stay linked).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moves_independently: bool,
 }
 
 /// A line across a piece that the cloth is folded along: a pressed crease
@@ -887,6 +891,7 @@ impl PatternPiece {
             edge_stitches: Vec::new(),
             folds: Vec::new(),
             mirrored_clone: None,
+            moves_independently: false,
         }
     }
 

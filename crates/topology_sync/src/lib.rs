@@ -14,6 +14,7 @@
 
 pub mod analysis;
 pub mod mesh;
+pub mod selection;
 pub mod solver;
 pub mod sync;
 pub mod triangulate;
@@ -21,7 +22,9 @@ pub mod triangulate;
 pub use analysis::{clearance_map, strain_map};
 pub use mesh::{GarmentMesh, PieceSpan, RayHit, Stitch, VertexOrigin};
 pub use solver::{
-    ClothSolver, Collider, DistanceField, SolverBackend, SolverContext, SolverSettings, SolverStats,
+    ClothSolver, Collider, DistanceField, Grab, GrabReach, GrabSettings, SolverBackend,
+    SolverContext, SolverSettings, SolverStats,
 };
+pub use selection::{fabric_distances, fabric_graph, soft_selection};
 pub use sync::{GarmentTopology, PatternLocation, SurfaceLocation, SyncReport, TopologySync};
 pub use triangulate::{MeshingParams, PieceMesh};

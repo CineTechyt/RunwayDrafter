@@ -19,7 +19,8 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use cad_core::PatternDocument;
 use glam::Vec3;
 use topology_sync::{
-    ClothSolver, Collider, DistanceField, GarmentMesh, SolverContext, SolverSettings, SolverStats,
+    ClothSolver, Collider, DistanceField, GarmentMesh, Grab, SolverContext, SolverSettings,
+    SolverStats,
 };
 
 /// A step moves a vertex less than this when it is at rest, metres.
@@ -66,7 +67,12 @@ enum Command {
     Scene(Box<Scene>),
     /// The cloth was moved from outside: continue from here, at rest.
     Positions(Vec<Vec3>, u64),
-    Grab(Option<(u32, Vec3, f32, f32)>),
+    /// The move tool took hold of the cloth...
+    BeginGrab(Grab),
+    /// ...moved it on...
+    MoveGrab(Vec3),
+    /// ...and let go.
+    EndGrab,
     /// Keep stepping (`true`) or stop.
     Run(bool),
 }
@@ -121,14 +127,18 @@ impl Worker {
                 self.epoch = epoch;
                 self.still = 0;
             }
-            Command::Grab(grab) => {
-                self.grabbing = grab.is_some();
-                match grab {
-                    Some((vertex, at, radius, strength)) => {
-                        self.solver.set_grab(vertex, at, radius, strength)
-                    }
-                    None => self.solver.clear_grab(),
-                }
+            Command::BeginGrab(grab) => {
+                self.grabbing = true;
+                self.solver.begin_grab(&grab);
+                self.still = 0;
+            }
+            Command::MoveGrab(target) => {
+                self.solver.move_grab(target);
+                self.still = 0;
+            }
+            Command::EndGrab => {
+                self.grabbing = false;
+                self.solver.clear_grab();
                 self.still = 0;
             }
             Command::Run(run) => {
@@ -256,12 +266,18 @@ impl Simulation {
         self.send(Command::Positions(mesh.positions.clone(), epoch));
     }
 
-    pub fn set_grab(&mut self, vertex: u32, at: Vec3, radius: f32, strength: f32) {
-        self.send(Command::Grab(Some((vertex, at, radius, strength))));
+    /// The move tool takes hold of the cloth (see [`ClothSolver::begin_grab`]).
+    pub fn begin_grab(&mut self, grab: Grab) {
+        self.send(Command::BeginGrab(grab));
+    }
+
+    /// Where the grabbed point should go now.
+    pub fn move_grab(&mut self, target: Vec3) {
+        self.send(Command::MoveGrab(target));
     }
 
     pub fn clear_grab(&mut self) {
-        self.send(Command::Grab(None));
+        self.send(Command::EndGrab);
     }
 
     /// Whether this runs on its own thread.

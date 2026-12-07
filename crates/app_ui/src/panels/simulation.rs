@@ -1,6 +1,6 @@
 //! Solver controls: backend, sub-stepping, forces and mesh resolution.
 
-use topology_sync::SolverBackend;
+use topology_sync::{GrabReach, GrabSettings, SolverBackend};
 
 use super::{Panel, PanelContext, property_grid};
 use crate::state::{SimulationState, UiCommand};
@@ -193,6 +193,47 @@ impl Panel for SimulationPanel {
                 "Checks every particle's whole path against the body mesh, so fast cloth cannot \
                  jump through thin parts such as fingers.",
             );
+            ui.end_row();
+        });
+
+        // --- move tool ------------------------------------------------------------
+        ui.add_space(8.0);
+        ui.strong("Moving cloth in 3D");
+        property_grid(ui, "move_cloth", |ui| {
+            ui.label("Falloff distance");
+            let mut centimetres = sim.grab.falloff * 100.0;
+            let (low, high) = GrabSettings::FALLOFF_RANGE.into_inner();
+            if ui
+                .add(
+                    egui::Slider::new(&mut centimetres, low * 100.0..=high * 100.0)
+                        .logarithmic(true)
+                        .suffix(" cm"),
+                )
+                .on_hover_text(
+                    "How far round the point you drag the cloth comes along. The middle follows \
+                     the cursor, the edge less and less; small values pinch a single point.",
+                )
+                .changed()
+            {
+                sim.grab.falloff = centimetres / 100.0;
+            }
+            ui.end_row();
+
+            ui.label("Falloff power");
+            ui.add(egui::Slider::new(&mut sim.grab.power, GrabSettings::POWER_RANGE))
+                .on_hover_text(
+                    "Negative: more of the selection moves together. Positive: the pull \
+                     gathers round the point you drag.",
+                );
+            ui.end_row();
+
+            ui.label("Select");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut sim.grab.reach, GrabReach::Surface, "Surface")
+                    .on_hover_text("Along the fabric: only the layer you clicked");
+                ui.selectable_value(&mut sim.grab.reach, GrabReach::Straight, "Straight")
+                    .on_hover_text("Everything within the distance, through layers");
+            });
             ui.end_row();
         });
 

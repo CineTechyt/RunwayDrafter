@@ -33,7 +33,7 @@ pub use edit::{DocumentChange, DocumentSnapshot, EditCommand, EditError, History
 pub use geometry::{CubicBezier, Curve, CurveSegment, Line, QuadBezier};
 pub use ids::{EdgeRef, FabricId, HandleKind, HandleRef, PieceId, SeamId};
 pub use lines::EdgeSpan;
-pub use material::{Fabric, FabricMaps, FabricPattern, FabricPhysics};
+pub use material::{Fabric, FabricMaps, FabricPattern, FabricPhysics, MeasuredFabric};
 pub use params::{Axis, Guide, LengthRule, Measured, Param, ParamKind, Parameters, Variable};
 pub use pattern::{
     Arrangement, BodyPart, Button, ButtonFinish, ButtonStyle, Buttonhole, ButtonholeRef,

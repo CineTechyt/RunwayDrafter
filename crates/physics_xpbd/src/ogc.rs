@@ -102,6 +102,9 @@ pub struct StepInput<'a> {
     /// body `body` and `body_mesh` show.
     pub body_lag: f32,
     pub colliders: &'a [Ellipsoid],
+    /// The move tool's hold: vertex, where it is pulled to and how hard,
+    /// N/m; empty for none.
+    pub pull: &'a [(u32, Vec3A, f32)],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -187,6 +190,9 @@ impl<T: Copy> Csr<T> {
 /// Topology and the contacts of the last detection.
 #[derive(Debug, Clone, Default)]
 pub struct Ogc {
+    /// Per vertex during a sub-step: where the move tool pulls it and how
+    /// hard (empty while nothing is held).
+    pull: Vec<(Vec3A, f32)>,
     triangles: Vec<[u32; 3]>,
     edges: Vec<[u32; 2]>,
     /// Per vertex, the sorted vertices within two hops (mesh edges and
@@ -314,6 +320,7 @@ impl Ogc {
         }
 
         Self {
+            pull: Vec::new(),
             triangles,
             edges,
             near,
@@ -691,6 +698,15 @@ impl Ogc {
         let h = input.h;
         self.stats = OgcStats::default();
         let start: Vec<Vec3A> = state.positions.clone();
+        self.pull.clear();
+        if !input.pull.is_empty() {
+            self.pull.resize(n, (Vec3A::ZERO, 0.0));
+            for &(i, goal, stiffness) in input.pull {
+                if let Some(slot) = self.pull.get_mut(i as usize) {
+                    *slot = (goal, stiffness);
+                }
+            }
+        }
         // Inertia: where each vertex would go without any force but gravity.
         let inertia: Vec<Vec3A> = start
             .iter()
@@ -965,6 +981,13 @@ impl Ogc {
         // Force (negative gradient) and Hessian of the local energy.
         let mut force = (inertia[i] - xi) * inertia_stiffness;
         let mut hessian = Mat3A::from_diagonal(glam::Vec3::splat(inertia_stiffness));
+        // The move tool's spring.
+        if let Some(&(goal, stiffness)) = self.pull.get(i)
+            && stiffness > 0.0
+        {
+            force += (goal - xi) * stiffness;
+            hessian += Mat3A::from_diagonal(glam::Vec3::splat(stiffness));
+        }
 
         // --- the model's rows: ½·k·(|Σ wₖ·xₖ| − rest)² -----------------------
         for &(e, slot) in self.rows.of(i) {

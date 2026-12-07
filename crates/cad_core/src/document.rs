@@ -265,6 +265,7 @@ impl PatternDocument {
         }
         copy.id = new_id;
         copy.mirrored_clone = None;
+        copy.moves_independently = false;
         copy.name = if mirrored {
             format!("{} mirrored", copy.name)
         } else {
@@ -292,9 +293,9 @@ impl PatternDocument {
         clone.id = new_id;
         clone.name = format!("{} (mirrored clone)", source.name);
         clone.mirrored_clone = Some(source_id);
+        clone.moves_independently = false;
         clone.apply_transform(crate::transform::PieceTransform::FlipHorizontal);
-        clone.placement.angle = -clone.placement.angle;
-        clone.placement.part = clone.placement.part.mirrored();
+        clone.placement = self.mirrored_placement(&source.placement);
 
         clone.outline.translate(offset);
         clone.map_details(|p| p + offset);
@@ -305,6 +306,7 @@ impl PatternDocument {
         // Set the clone link on the source piece as well.
         if let Some(src) = self.piece_mut(source_id) {
             src.mirrored_clone = Some(new_id);
+            src.moves_independently = false;
         }
 
         self.pieces.push(clone);
@@ -317,14 +319,76 @@ impl PatternDocument {
         let Some(other_id) = self.piece(id).and_then(|p| p.mirrored_clone) else {
             return false;
         };
-        if let Some(p) = self.piece_mut(id) {
-            p.mirrored_clone = None;
-        }
-        if let Some(other) = self.piece_mut(other_id) {
-            other.mirrored_clone = None;
+        for piece in [id, other_id] {
+            if let Some(p) = self.piece_mut(piece) {
+                p.mirrored_clone = None;
+                p.moves_independently = false;
+            }
         }
         self.touch();
         true
+    }
+
+    /// Whether `id` and its mirrored clone are placed on the body as each
+    /// other's mirror image.
+    pub fn mirrored_moves_linked(&self, id: PieceId) -> bool {
+        self.piece(id)
+            .is_some_and(|p| p.mirrored_clone.is_some() && !p.moves_independently)
+    }
+
+    /// Links or unlinks how `id` and its mirrored clone move on the body;
+    /// their shapes stay linked either way. Linking again puts the partner
+    /// opposite `id`.
+    pub fn set_mirrored_moves_linked(&mut self, id: PieceId, linked: bool) -> bool {
+        let Some(other_id) = self.piece(id).and_then(|p| p.mirrored_clone) else {
+            return false;
+        };
+        if self.mirrored_moves_linked(id) == linked {
+            return false;
+        }
+        for piece in [id, other_id] {
+            if let Some(p) = self.piece_mut(piece) {
+                p.moves_independently = !linked;
+            }
+        }
+        if linked {
+            self.sync_mirrored_placement(id);
+        }
+        self.touch();
+        true
+    }
+
+    /// The placement of a mirrored clone on the other side of the body. A
+    /// piece lying under another (a pocket bag under its front) lies under
+    /// that piece's own mirrored clone, if it has one.
+    fn mirrored_placement(&self, placement: &crate::pattern::Placement) -> crate::pattern::Placement {
+        let mut mirrored = *placement;
+        mirrored.angle = -placement.angle;
+        mirrored.part = placement.part.mirrored();
+        mirrored.under = placement
+            .under
+            .map(|host| self.piece(host).and_then(|p| p.mirrored_clone).unwrap_or(host));
+        mirrored
+    }
+
+    /// If `source_id`'s mirrored clone moves with it, places the clone on
+    /// the body as the mirror image of `source_id` (across the body's
+    /// centre plane, x = 0). Its 2D layout position stays.
+    pub fn sync_mirrored_placement(&mut self, source_id: PieceId) -> Option<PieceId> {
+        if !self.mirrored_moves_linked(source_id) {
+            return None;
+        }
+        let source = self.piece(source_id)?;
+        let clone_id = source.mirrored_clone?;
+        let placement = self.mirrored_placement(&source.placement);
+        let (translation, rotation, curvature) = mirrored_arrangement(&source.arrangement);
+        let clone = self.piece_mut(clone_id)?;
+        clone.placement = placement;
+        clone.arrangement.translation = translation;
+        clone.arrangement.rotation = rotation;
+        clone.arrangement.curvature = curvature;
+        self.touch();
+        Some(clone_id)
     }
 
     /// If `source_id` has a linked mirrored clone, updates the clone's geometry,
@@ -347,10 +411,8 @@ impl PatternDocument {
         mirrored.id = clone_id;
         mirrored.name = clone.name.clone();
         mirrored.mirrored_clone = Some(source_id);
-        mirrored.placement.angle = -source.placement.angle;
-        mirrored.placement.height = source.placement.height;
-        mirrored.placement.depth = source.placement.depth;
-        mirrored.placement.part = source.placement.part.mirrored();
+        mirrored.moves_independently = source.moves_independently;
+        mirrored.placement = self.mirrored_placement(&source.placement);
         mirrored.layer = source.layer;
         mirrored.fabric = source.fabric;
 
@@ -364,6 +426,17 @@ impl PatternDocument {
         mirrored.grainline.origin += delta;
         mirrored.uv.origin += delta;
         mirrored.arrangement.anchor += delta;
+        let (translation, rotation, curvature) = mirrored_arrangement(&source.arrangement);
+        mirrored.arrangement.translation = translation;
+        mirrored.arrangement.rotation = rotation;
+        mirrored.arrangement.curvature = curvature;
+        if source.moves_independently {
+            // Only the shape follows: the clone stays where it was put on
+            // the body.
+            let clone = &self.pieces[clone_idx];
+            mirrored.placement = clone.placement;
+            mirrored.arrangement = clone.arrangement;
+        }
 
         self.pieces[clone_idx] = mirrored;
         self.touch();
@@ -399,39 +472,6 @@ impl PatternDocument {
         piece.uv.origin += delta;
         piece.arrangement.anchor += delta;
         self.touch();
-        true
-    }
-
-    /// Moves a piece in the 2D layout and mirrors that layout movement across
-    /// the pair's vertical axis onto its linked partner.
-    pub fn move_piece_linked(&mut self, id: PieceId, delta: Vec2) -> bool {
-        if !self.move_piece(id, delta) {
-            return false;
-        }
-        let partner_id = match self.piece(id).and_then(|piece| piece.mirrored_clone) {
-            Some(partner_id) => partner_id,
-            None => return true,
-        };
-
-        let (source_lo, source_hi) = self
-            .piece(id)
-            .expect("moved piece was removed")
-            .outline
-            .bounds();
-        let (partner_lo, partner_hi) = match self.piece(partner_id) {
-            Some(piece) => piece.outline.bounds(),
-            None => return true,
-        };
-        let source_centre = (source_lo + source_hi) * 0.5;
-        let partner_centre = (partner_lo + partner_hi) * 0.5;
-        let source_before_x = source_centre.x - delta.x;
-        let axis_x = (source_before_x + partner_centre.x) * 0.5;
-        let target_partner_centre =
-            Vec2::new(axis_x * 2.0 - source_centre.x, partner_centre.y + delta.y);
-        let partner_delta = target_partner_centre - partner_centre;
-        if partner_delta != Vec2::ZERO {
-            self.move_piece(partner_id, partner_delta);
-        }
         true
     }
 
@@ -1530,6 +1570,21 @@ fn pair_along_rows(
     b.into_iter().zip(h).collect()
 }
 
+
+/// Translation, rotation and curvature of a mirrored clone's arrangement:
+/// the mirror image across the body's centre plane (x = 0). The clone's
+/// outline is flipped left to right, so mirroring the world and flipping
+/// the piece back leaves a proper rotation, `(x, -y, -z, w)`.
+fn mirrored_arrangement(arrangement: &crate::pattern::Arrangement) -> (Vec3, Quat, f32) {
+    let t = arrangement.translation;
+    let r = arrangement.rotation;
+    (
+        Vec3::new(-t.x, t.y, t.z),
+        Quat::from_xyzw(r.x, -r.y, -r.z, r.w),
+        arrangement.curvature,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1767,26 +1822,48 @@ mod tests {
     }
 
     #[test]
-    fn moving_a_mirrored_clone_moves_its_partner_across_the_layout_midpoint() {
+    fn mirrored_clones_move_alone_in_2d_but_mirrored_on_the_body() {
         let mut doc = PatternDocument::demo_top();
         let source_id = doc.pieces()[0].id;
         let clone_id = doc.clone_piece_mirrored(source_id).expect("cloned");
+        let clone_before = doc.piece(clone_id).unwrap().outline.bounds();
 
-        let (source_lo_before, source_hi_before) = doc.piece(source_id).unwrap().outline.bounds();
-        let (clone_lo_before, clone_hi_before) = doc.piece(clone_id).unwrap().outline.bounds();
-        let source_centre_before = (source_lo_before + source_hi_before) * 0.5;
-        let clone_centre_before = (clone_lo_before + clone_hi_before) * 0.5;
-        let axis_x = (source_centre_before.x + clone_centre_before.x) * 0.5;
+        // 2D: only the dragged piece moves.
+        assert!(doc.move_piece(source_id, Vec2::new(35.0, 12.0)));
+        assert_eq!(doc.piece(clone_id).unwrap().outline.bounds(), clone_before);
 
-        let delta = Vec2::new(35.0, 12.0);
-        assert!(doc.move_piece_linked(source_id, delta));
+        // On the body: the partner follows as the mirror image.
+        let source = doc.piece_mut(source_id).unwrap();
+        source.placement.angle = 30.0;
+        source.placement.height = 40.0;
+        source.arrangement.translation = Vec3::new(0.1, 1.2, 0.2);
+        source.arrangement.rotation = Quat::from_rotation_y(0.5);
+        assert_eq!(doc.sync_mirrored_placement(source_id), Some(clone_id));
+        let source = doc.piece(source_id).unwrap().clone();
+        let clone = doc.piece(clone_id).unwrap();
+        assert_eq!(clone.placement.angle, -30.0);
+        assert_eq!(clone.placement.height, 40.0);
+        assert!((clone.arrangement.translation - Vec3::new(-0.1, 1.2, 0.2)).length() < 1e-6);
+        // Each point of the clone lands on the mirror image of its twin.
+        let (lo, hi) = source.outline.bounds();
+        let (clo, chi) = clone.outline.bounds();
+        let p = Vec2::new(lo.x + 10.0, (lo.y + hi.y) * 0.5);
+        let twin = Vec2::new(chi.x - 10.0, (clo.y + chi.y) * 0.5);
+        let a = source.arrangement.place(p);
+        let b = clone.arrangement.place(twin);
+        assert!((b - Vec3::new(-a.x, a.y, a.z)).length() < 1e-4, "{a} vs {b}");
 
-        let (source_lo_after, source_hi_after) = doc.piece(source_id).unwrap().outline.bounds();
-        let (clone_lo_after, clone_hi_after) = doc.piece(clone_id).unwrap().outline.bounds();
-        let source_centre_after = (source_lo_after + source_hi_after) * 0.5;
-        let clone_centre_after = (clone_lo_after + clone_hi_after) * 0.5;
+        // Movement unlinked: the shape follows, the placement does not.
+        assert!(doc.set_mirrored_moves_linked(clone_id, false));
+        assert!(!doc.mirrored_moves_linked(source_id));
+        doc.piece_mut(source_id).unwrap().placement.angle = 60.0;
+        assert_eq!(doc.sync_mirrored_placement(source_id), None);
+        doc.sync_mirrored_clone(source_id);
+        assert_eq!(doc.piece(clone_id).unwrap().placement.angle, -30.0);
+        assert_eq!(doc.piece(clone_id).unwrap().mirrored_clone, Some(source_id));
 
-        assert!((clone_centre_after.x - (axis_x * 2.0 - source_centre_after.x)).abs() < 1e-3);
-        assert!((clone_centre_after.y - (clone_centre_before.y + delta.y)).abs() < 1e-3);
+        // Linked again: the partner is put opposite the piece relinked.
+        assert!(doc.set_mirrored_moves_linked(source_id, true));
+        assert_eq!(doc.piece(clone_id).unwrap().placement.angle, -60.0);
     }
 }

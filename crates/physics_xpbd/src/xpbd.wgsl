@@ -8,6 +8,8 @@
 const INVALID: u32 = 0xffffffffu;
 const ROW_ACTIVE: u32 = 1u;
 const ROW_SEAM: u32 = 2u;
+const ROW_LATE: u32 = 8u;
+const LATE_SEAM_START: f32 = 0.4;
 const MAX_COLLIDERS: u32 = 32u;
 // Particles this close to the collision margin count as resting on the body.
 const CONTACT_BAND: f32 = 0.003;
@@ -155,7 +157,11 @@ fn solve(@builtin(global_invocation_id) id: vec3<u32>) {
         // Seam rows keep the gap they close to in `fold_limit`.
         var fold_limit = row.fold_limit;
         if (row.flags & ROW_SEAM) != 0u {
-            rest = row.fold_limit + (row.rest - row.fold_limit) * frame.seam_gap;
+            var gap = frame.seam_gap;
+            if (row.flags & ROW_LATE) != 0u {
+                gap = min(gap / LATE_SEAM_START, 1.0);
+            }
+            rest = row.fold_limit + (row.rest - row.fold_limit) * gap;
             fold_limit = 0.0;
         }
         var compliance = row.compliance;

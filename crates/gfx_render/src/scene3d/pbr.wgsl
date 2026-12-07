@@ -665,7 +665,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let v_t = vec3<f32>(dot(v, frame[0]), dot(v, frame[1]), dot(v, geometric_n));
     let key_t = vec3<f32>(dot(key, frame[0]), dot(key, frame[1]), dot(key, geometric_n));
 
-    if object.overlay.x > 0.5 {
+    if object.overlay.x > 0.5 && object.overlay.x < 2.5 {
         // No tone mapping: the legend must match the surface.
         return vec4<f32>(technical_color(in.value, n, v) + object.emissive.rgb, 1.0);
     }
@@ -1015,5 +1015,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
     // Filmic tone mapping; the sRGB target applies the transfer function.
     color = aces(color * 0.9);
+    // The move tool's hold (mode 3): the cloth taken along glows warm by
+    // its share of the move, as CLO shows its soft selection.
+    if object.overlay.x > 2.5 {
+        color = mix(color, vec3<f32>(1.0, 0.72, 0.25), clamp(in.value, 0.0, 1.0) * 0.6);
+    }
     return vec4<f32>(color, alpha);
 }

@@ -44,7 +44,7 @@ use rayon::prelude::*;
 use topology_sync::DistanceField;
 
 use crate::cpu::State;
-use crate::model::{INVALID, Model, ROW_ACTIVE, ROW_SEAM};
+use crate::model::{INVALID, Model, ROW_ACTIVE, ROW_LATE, ROW_SEAM, late_seam_gap};
 
 /// Stiffness of a stitch, N/m: far stiffer than fabric, so seams stay shut.
 const SEAM_STIFFNESS: f32 = 1e5;
@@ -103,6 +103,8 @@ struct Term {
     closed: f32,
     stiffness: f32,
     seam: bool,
+    /// A seam sewn after the others.
+    late: bool,
     /// For strain rows: the strain beyond which the fabric locks.
     limit: f32,
 }
@@ -133,7 +135,12 @@ impl Term {
     #[inline]
     fn rest(&self, seam_gap: f32) -> f32 {
         if self.seam {
-            self.closed + (self.rest - self.closed) * seam_gap
+            let gap = if self.late {
+                late_seam_gap(seam_gap)
+            } else {
+                seam_gap
+            };
+            self.closed + (self.rest - self.closed) * gap
         } else {
             self.rest
         }
@@ -221,6 +228,9 @@ pub struct StepInput<'a> {
     /// side of (see [`physics_collision::ClothContacts::pairs`]); empty for
     /// none.
     pub cloth: &'a [[Option<ContactPair>; 2]],
+    /// The move tool's hold: vertex, where it is pulled to and how hard,
+    /// N/m; empty for none.
+    pub pull: &'a [(u32, Vec3A, f32)],
 }
 
 impl StepInput<'_> {
@@ -396,6 +406,7 @@ impl Global {
                         1.0 / row.compliance.max(1e-12)
                     },
                     seam,
+                    late: row.flags & ROW_LATE != 0,
                     limit: if strain && !seam {
                         STRETCH_LIMIT[slot / 2]
                     } else {
@@ -524,6 +535,19 @@ impl Global {
                 self.start[i]
             }
         }));
+        // How strongly each vertex is kept to its target, N/m: its inertia,
+        // and the move tool's spring, which moves the target towards
+        // where it pulls (the sum of two quadratics is one).
+        let mut keep: Vec<f32> = self.mass.iter().map(|&m| m * inertia).collect();
+        for &(i, goal, stiffness) in input.pull {
+            let i = i as usize;
+            if i < n && self.mass[i] > 0.0 && stiffness > 0.0 {
+                let total = keep[i] + stiffness;
+                self.target[i] = (self.target[i] * keep[i] + goal * stiffness) / total;
+                keep[i] = total;
+            }
+        }
+        let keep = &keep;
 
         let (start, previous_load, friction) = (&self.start, &self.load, input.friction);
         let previous_cloth_load = &self.cloth_load;
@@ -755,7 +779,7 @@ impl Global {
                 .into_par_iter()
                 .with_min_len(512)
                 .map(|i| {
-                    f64::from(0.5 * mass[i] * inertia * (x[i] - target[i]).length_squared())
+                    f64::from(0.5 * keep[i] * (x[i] - target[i]).length_squared())
                         + f64::from(contact(i, x[i], &planes[i]).energy)
                         + if input.cloth.is_empty() {
                             0.0
@@ -812,7 +836,7 @@ impl Global {
                     if mass[i] <= 0.0 {
                         return Vec3A::ZERO;
                     }
-                    let mut g = (x[i] - target[i]) * (mass[i] * inertia) + contacts[i].gradient;
+                    let mut g = (x[i] - target[i]) * keep[i] + contacts[i].gradient;
                     if let Some(cloth) = cloth_gradient.get(i) {
                         g += *cloth;
                     }
@@ -878,7 +902,7 @@ impl Global {
                     let pair = &self.pairs[self.own[i] as usize];
                     // A pinned vertex is held by a mass no force moves.
                     let m = if mass[i] > 0.0 {
-                        f64::from(mass[i] * inertia)
+                        f64::from(keep[i])
                     } else {
                         1e12
                     };
@@ -1083,6 +1107,7 @@ mod tests {
             body_mesh: None,
             body_lag: 0.0,
             cloth: &[],
+            pull: &[],
         }
     }
 

@@ -268,6 +268,40 @@ impl Panel for MaterialPanel {
 
         ui.add_space(8.0);
         ui.strong("Physical properties");
+        // How the cloth hangs, from a real one, keeping its look.
+        ui.horizontal(|ui| {
+            ui.label("Behaves like");
+            egui::ComboBox::from_id_salt("fabric-physics-preset")
+                .selected_text("Choose a cloth…")
+                .height(480.0)
+                .show_ui(ui, |ui| {
+                    let mut choices: Vec<(String, cad_core::FabricPhysics)> =
+                        cad_core::fabric_library::presets()
+                            .into_iter()
+                            .map(|f| (f.name, f.physics))
+                            .collect();
+                    choices.extend(cad_core::FabricPattern::ALL.into_iter().map(|p| {
+                        (
+                            format!("{} (generic)", p.label()),
+                            cad_core::fabric_library::physics_for(p),
+                        )
+                    }));
+                    for (name, hang) in choices {
+                        let label = format!(
+                            "{name} — {:.0} g/m² ({:.1} oz)",
+                            hang.density,
+                            hang.ounces()
+                        );
+                        if ui
+                            .selectable_label(fabric.physics == hang, label)
+                            .clicked()
+                        {
+                            fabric.physics = hang;
+                            changed = true;
+                        }
+                    }
+                });
+        });
         let physics = &mut fabric.physics;
         property_grid(ui, "fabric physics", |ui| {
             ui.label("Density");
@@ -277,7 +311,9 @@ impl Panel for MaterialPanel {
                         .range(10.0..=2000.0)
                         .suffix(" g/m²"),
                 )
+                .on_hover_text("Weight of a square metre of the cloth. Denim is sold in ounces per square yard: 1 oz/yd² ≈ 34 g/m².")
                 .changed();
+            ui.weak(format!("{:.1} oz/yd²", physics.ounces()));
             ui.end_row();
             ui.label("Thickness");
             changed |= ui
@@ -289,14 +325,43 @@ impl Panel for MaterialPanel {
                 )
                 .changed();
             ui.end_row();
-            for (label, value) in [
-                ("Stretch (weft)", &mut physics.stretch_weft),
-                ("Stretch (warp)", &mut physics.stretch_warp),
-                ("Shear", &mut physics.shear),
-                ("Bending", &mut physics.bending),
-            ] {
-                ui.label(label);
-                changed |= ui.add(egui::Slider::new(value, 0.0..=1.0)).changed();
+            // What each slider means in real units, next to it.
+            let readout = |physics: &cad_core::FabricPhysics, row: usize| match row {
+                0 => stiffness(physics.weft_stiffness()),
+                1 => stiffness(physics.warp_stiffness()),
+                2 => format!("{:.0} N/m", physics.shear_stiffness()),
+                _ => format!("{:.1e} N·m", physics.bending_rigidity()),
+            };
+            let hints = [
+                "How hard the cloth resists being pulled across (weft). Knits and stretch wovens give here; woven cotton hardly does.",
+                "How hard it resists being pulled along the grain (warp, down the garment). Woven cloth is stiffest here.",
+                "How hard it resists skewing out of square. Woven cloth shears far more easily than it stretches; this lets it shape round the body.",
+                "How hard it is to bend: silk folds in fine ripples, heavy denim in broad tubes. Thicker cloth bends harder.",
+            ];
+            let rows = [
+                ("Stretch (weft)", physics.stretch_weft),
+                ("Stretch (warp)", physics.stretch_warp),
+                ("Shear", physics.shear),
+                ("Bending", physics.bending),
+            ];
+            for (row, ((label, mut value), hint)) in rows.into_iter().zip(hints).enumerate() {
+                ui.label(label).on_hover_text(hint);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Slider::new(&mut value, 0.0..=1.0).show_value(false))
+                        .on_hover_text(hint)
+                        .changed()
+                    {
+                        changed = true;
+                        match row {
+                            0 => physics.stretch_weft = value,
+                            1 => physics.stretch_warp = value,
+                            2 => physics.shear = value,
+                            _ => physics.bending = value,
+                        }
+                    }
+                    ui.weak(readout(physics, row));
+                });
                 ui.end_row();
             }
         });
@@ -351,32 +416,18 @@ fn preset(id: cad_core::FabricId, pattern: cad_core::FabricPattern) -> cad_core:
         cad_core::FabricPattern::Satin => 0.24,
         _ => 0.82,
     };
-    fabric.physics = match pattern {
-        cad_core::FabricPattern::Leather => cad_core::FabricPhysics {
-            density: 850.0,
-            stretch_weft: 0.12,
-            stretch_warp: 0.16,
-            shear: 0.18,
-            bending: 0.82,
-            thickness: 1.2,
-        },
-        cad_core::FabricPattern::Denim => cad_core::FabricPhysics {
-            density: 420.0,
-            stretch_weft: 0.18,
-            stretch_warp: 0.28,
-            shear: 0.35,
-            bending: 0.52,
-            thickness: 0.8,
-        },
-        cad_core::FabricPattern::Corduroy => cad_core::FabricPhysics {
-            density: 360.0,
-            stretch_weft: 0.25,
-            stretch_warp: 0.32,
-            shear: 0.35,
-            bending: 0.42,
-            thickness: 0.9,
-        },
-        _ => fabric.physics,
-    };
+    fabric.physics = cad_core::fabric_library::physics_for(pattern);
     fabric
+}
+
+/// A tensile stiffness, with how far 10 N pulling on a 10 cm wide strip
+/// (a firm tug) stretches it.
+fn stiffness(n_per_m: f32) -> String {
+    let strain = 100.0 / n_per_m.max(1e-3) * 100.0;
+    let force = if n_per_m >= 1_000.0 {
+        format!("{:.1} kN/m", n_per_m / 1_000.0)
+    } else {
+        format!("{:.0} N/m", n_per_m)
+    };
+    format!("{force} · tug: {strain:.1} %")
 }

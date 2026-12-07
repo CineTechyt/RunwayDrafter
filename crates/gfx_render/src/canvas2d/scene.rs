@@ -45,6 +45,18 @@ pub struct CanvasOverlay {
     pub sketch_cursor: Option<Vec2>,
     /// A point about to be added to a line.
     pub marker: Option<Vec2>,
+    /// The avatar drawn flat behind the pieces.
+    pub silhouette: Option<CanvasSilhouette>,
+}
+
+/// The avatar's silhouette for the 2D view (see `avatar::Silhouette`): in
+/// metres, placed on the pattern at `offset` (mm).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasSilhouette {
+    /// Triangles, three corners each.
+    pub fill: std::sync::Arc<Vec<Vec2>>,
+    pub outline: std::sync::Arc<Vec<[Vec2; 2]>>,
+    pub offset: Vec2,
 }
 
 impl Default for CanvasOverlay {
@@ -61,6 +73,7 @@ impl Default for CanvasOverlay {
             sketch_points: Vec::new(),
             sketch_cursor: None,
             marker: None,
+            silhouette: None,
         }
     }
 }
@@ -90,6 +103,9 @@ pub fn build(
     let px = camera.pixel_size();
     if overlay.show_grid {
         grid(batch, camera, viewport);
+    }
+    if let Some(silhouette) = &overlay.silhouette {
+        draw_silhouette(batch, silhouette, px);
     }
     for piece in doc.pieces() {
         let selected = overlay.selected_piece == Some(piece.id);
@@ -218,6 +234,21 @@ fn highlight_line(
             2.0 * px,
             highlight.color,
         );
+    }
+}
+
+/// The avatar under everything: a faint fill and a thin outline.
+fn draw_silhouette(batch: &mut CanvasBatch, silhouette: &CanvasSilhouette, px: f32) {
+    let place = |p: Vec2| silhouette.offset + p * 1000.0;
+    let corners: Vec<Vec2> = silhouette.fill.iter().map(|&p| place(p)).collect();
+    batch.triangles(
+        &corners,
+        0..corners.len() as u32,
+        srgba(170, 190, 220, 0.10),
+    );
+    let line = srgba(190, 210, 240, 0.45);
+    for &[a, b] in silhouette.outline.iter() {
+        batch.segment(place(a), place(b), 1.5 * px, line);
     }
 }
 

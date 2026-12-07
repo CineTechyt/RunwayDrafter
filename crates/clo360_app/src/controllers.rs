@@ -431,14 +431,10 @@ impl CanvasTool {
                 }
             } else if let (Some(drag), Some(at)) = (&mut self.piece_drag, pointer) {
                 let delta = at - drag.last;
-                if delta != Vec2::ZERO && document.move_piece_linked(drag.piece, delta) {
+                // Only this piece: a mirrored clone mirrors how it is placed
+                // on the body, not where it lies in the 2D layout.
+                if delta != Vec2::ZERO && document.move_piece(drag.piece, delta) {
                     changes.push(DocumentChange::PieceGeometry(drag.piece));
-                    if let Some(clone_id) = document
-                        .piece(drag.piece)
-                        .and_then(|piece| piece.mirrored_clone)
-                    {
-                        changes.push(DocumentChange::PieceGeometry(clone_id));
-                    }
                     drag.last = at;
                     drag.moved = true;
                 }
@@ -1050,6 +1046,8 @@ pub fn update_scene(
                     (piece.placement.height - delta.y * 0.5).clamp(-800.0, 800.0);
             }
             if delta.x != 0.0 || delta.y != 0.0 {
+                // A linked mirrored clone moves opposite on the other side.
+                document.sync_mirrored_placement(id);
                 editor.timeline.stop();
                 document.touch();
                 return true;
